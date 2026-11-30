@@ -246,15 +246,20 @@ jobs:
             echo "jdk=${jdk}"
             echo "jdk_url=${jdkUrl}"
             echo "jdk_sha256=${jdkSha256}"
+            # Optional: more JDKs the build's own toolchain asks for, exact downloads in the same order.
+            echo "toolchain_jdk_urls=${toolchainJdkUrls:-}"
+            echo "toolchain_jdk_sha256s=${toolchainJdkSha256s:-}"
             echo "tag=${gitTag}"
             echo "version=${edlVersion}"
             echo "artefacts=${edlArtefacts}"
             echo "timestamp=$(git log -1 --format=%cI "refs/tags/${gitTag}")"
           } >> "$GITHUB_OUTPUT"
-      - name: Install the JDK at the exact version in the buildspec, checked by SHA-256
+      - name: Install the JDKs at the exact versions in the buildspec, checked by SHA-256
         env:
           JDK_URL: ${{ steps.spec.outputs.jdk_url }}
           JDK_SHA256: ${{ steps.spec.outputs.jdk_sha256 }}
+          TC_URLS: ${{ steps.spec.outputs.toolchain_jdk_urls }}
+          TC_SHA256S: ${{ steps.spec.outputs.toolchain_jdk_sha256s }}
         run: |
           set -euo pipefail
           curl -fsSL -o "$RUNNER_TEMP/jdk.tar.gz" "$JDK_URL"
@@ -262,6 +267,28 @@ jobs:
           mkdir -p "$RUNNER_TEMP/jdk" && tar -xzf "$RUNNER_TEMP/jdk.tar.gz" -C "$RUNNER_TEMP/jdk" --strip-components=1
           echo "JAVA_HOME=$RUNNER_TEMP/jdk" >> "$GITHUB_ENV"
           echo "$RUNNER_TEMP/jdk/bin" >> "$GITHUB_PATH"
+          # A build whose toolchain compiles with another JDK (caffeine 3.1.8 asks for JDK 11 while
+          # Gradle runs on 17) gets each one listed in the buildspec, checked the same way.
+          read -r -a urls <<<"$TC_URLS"
+          read -r -a sums <<<"$TC_SHA256S"
+          [ "${#urls[@]}" -eq "${#sums[@]}" ] || { echo "::error::toolchainJdkUrls and toolchainJdkSha256s differ in length"; exit 1; }
+          paths="$RUNNER_TEMP/jdk"
+          for i in "${!urls[@]}"; do
+            [[ "${urls[$i]}" == https://* ]] || { echo "::error::toolchain JDK $i is not an https URL"; exit 1; }
+            [[ "${sums[$i]}" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::toolchain JDK $i has no SHA-256"; exit 1; }
+            d="$RUNNER_TEMP/toolchain-jdk-$i"
+            curl -fsSL -o "$d.tar.gz" "${urls[$i]}"
+            echo "${sums[$i]}  $d.tar.gz" | sha256sum -c -
+            mkdir -p "$d" && tar -xzf "$d.tar.gz" -C "$d" --strip-components=1
+            paths="$paths,$d"
+          done
+          # Every Gradle run below takes these. No build cache, local or remote: caffeine 3.1.8 turns
+          # on upstream's remote cache, which would put task outputs built elsewhere into this build.
+          # Toolchains use only the JDKs installed here: no download (foojay), no detection.
+          {
+            printf 'EDL_GRADLE_ARGS=--no-build-cache -Porg.gradle.java.installations.auto-download=false'
+            printf ' -Porg.gradle.java.installations.auto-detect=false -Porg.gradle.java.installations.paths=%s\n' "$paths"
+          } >> "$GITHUB_ENV"
       - name: Record the runner image (hosted runner images change weekly, this is the build host record)
         run: mkdir -p out/sbom && echo "${ImageOS:-unknown} ${ImageVersion:-unknown}" > "out/sbom/runner-${{ matrix.copy }}.txt"
       - name: Check out the upstream tag and apply the patch series
@@ -402,10 +429,11 @@ jobs:
           }
           # -Pversion overrides a version kept in gradle.properties. A build that computes its version
           # in code needs a version patch instead (Reason: build).
-          # Gradle toolchains must use the pinned JDK, never download one (foojay). A build that asks
-          # for another JDK fails by name, then add that JDK to manifest/toolchains.tsv.
+          # Gradle toolchains use only the pinned JDKs (EDL_GRADLE_ARGS), never a download (foojay).
+          # A build that asks for another JDK fails by name: list that JDK in the buildspec's
+          # toolchainJdkUrls and toolchainJdkSha256s.
           export JDK_CI="$JAVA_HOME"
-          (cd src && bash -c "${command} --dependency-verification=strict --init-script $RUNNER_TEMP/gradle-init/edl.gradle -Pversion=$VERSION -Dmaven.repo.local=$RUNNER_TEMP/m2 -Porg.gradle.java.installations.auto-download=false -Porg.gradle.java.installations.paths=$JAVA_HOME")
+          (cd src && bash -c "${command} --dependency-verification=strict --init-script $RUNNER_TEMP/gradle-init/edl.gradle -Pversion=$VERSION -Dmaven.repo.local=$RUNNER_TEMP/m2 $EDL_GRADLE_ARGS")
       - name: The full upstream test suite (owner decision 38)
         if: matrix.copy == 'a'
         run: |
@@ -423,8 +451,9 @@ jobs:
             fi
             echo '} } }'
           } > "$RUNNER_TEMP/gradle-init/skip.gradle"
+          # shellcheck disable=SC2086 # EDL_GRADLE_ARGS is a list of words, none with a space
           (cd src && ./gradlew --no-daemon --continue --init-script "$RUNNER_TEMP/gradle-init/edl.gradle" \
-            --init-script "$RUNNER_TEMP/gradle-init/skip.gradle" check)
+            --init-script "$RUNNER_TEMP/gradle-init/skip.gradle" $EDL_GRADLE_ARGS check)
       - name: Collect the outputs
         env:
           VERSION: ${{ steps.spec.outputs.version }}
@@ -443,7 +472,8 @@ jobs:
         if: matrix.copy == 'a'
         run: |
           set -euo pipefail
-          (cd src && ./gradlew --no-daemon --init-script "$RUNNER_TEMP/gradle-init/edl.gradle" cyclonedxBom)
+          # shellcheck disable=SC2086 # EDL_GRADLE_ARGS is a list of words, none with a space
+          (cd src && ./gradlew --no-daemon --init-script "$RUNNER_TEMP/gradle-init/edl.gradle" $EDL_GRADLE_ARGS cyclonedxBom)
           cp "$(find src/build/reports -name 'bom.json' | head -1)" src/target-bom.cdx.json   # UNVERIFIED output path
           mkdir -p out/sbom
           python3 - src/target-bom.cdx.json out/sbom/bom.cdx.json <<'PY'
