@@ -234,6 +234,6 @@ build. Requirements, each with its test:
   a build with the network on is refused at attest.
 - Already met in part: local builds run in the pinned linux/amd64 container (B11), Maven
   resolution is checked against the committed trusted checksums (P5), Gradle's toolchain auto
-  download is off, and the commons-cli calibration built a second time fully offline with a jar
+  download and detection and its build cache (local and remote) are off, and the commons-cli calibration built a second time fully offline with a jar
   byte identical to Maven Central's (2026-11-28).
 

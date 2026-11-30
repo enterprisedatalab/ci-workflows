@@ -394,8 +394,14 @@ jobs:
           . ./.buildspec
           # project.build.outputTimestamp from the tag's commit time makes jar entries stable when
           # the upstream POM does not set it (maven.apache.org/guides/mini/guide-reproducible-builds.html).
+          # Only then: a -D value overrides the POM's own, and the jars no longer match upstream's
+          # release (commons-cli 1.11.0 sets 22:38:24Z, its tag commit is 22:39:23Z: with the
+          # override no file matched Maven Central, without it all four did, 2026-11-30). A value
+          # set only in a parent POM is not seen by this check.
+          ts=""
+          grep -q '<project.build.outputTimestamp>' src/pom.xml || ts="-Dproject.build.outputTimestamp=$TS"
           (cd src && mvn -B -ntp -Dmaven.repo.local="$RUNNER_TEMP/m2" "${ENFORCER_MAVEN}:enforce" -Denforcer.rules=banDynamicVersions)
-          (cd src && bash -c "${command} -Dmaven.repo.local=$RUNNER_TEMP/m2 -Dproject.build.outputTimestamp=$TS") 2>&1 | tee "$RUNNER_TEMP/build.log"
+          (cd src && bash -c "${command} -Dmaven.repo.local=$RUNNER_TEMP/m2 $ts") 2>&1 | tee "$RUNNER_TEMP/build.log"
           # A plugin without a version in the POM is resolved to whatever is newest: a floating version.
           if grep -E "'build\.plugins\.plugin\.version' for .* is missing" "$RUNNER_TEMP/build.log"; then
             echo "::error::a plugin has no exact version. Pin it with a patch (Reason: build)."
