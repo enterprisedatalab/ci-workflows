@@ -1,0 +1,997 @@
+# Reusable workflow: build one Maven project from a mirror's release branch.
+#
+# Jobs, in order:
+#   layer-check  the release branch changes nothing upstream outside our layer, DEP-3 headers present,
+#                upstream tag still points at the pinned commit, every VEX statement carries its
+#                evidence, every exception line names its source, every skipped test names its
+#                reason and issue
+#   build        two independent builds (copies a and b) on fresh runners, the full upstream test
+#                suite on copy a, the SBOM on copy a in CycloneDX and, converted from it, SPDX
+#   compare      SHA-256 of every output of a against b, writes a reproducibility statement
+#   scan         Grype (gate: high and critical without a VEX statement fail), OSV-Scanner (report)
+#                and, on a release, OWASP Dependency-Check on the organisation's NVD snapshot
+#                (report only until decision V9 says otherwise)
+#   attest       SLSA build provenance and SBOM attestations, each an in-toto statement signed
+#                through GitHub artifact attestations, kept with the release (release only)
+#   release      after the owner approves the `release` environment (release only): per file an
+#                OpenPGP .asc by the organisation key and a cosign bundle by the organisation's
+#                cosign key, logged in the public Rekor transparency log (decision P3, DECIDED,
+#                owner decision 29). No checksum files: the job sends the SHA-256, SHA-512, SHA-1
+#                and MD5 of every file in the publish manifest, and the repository serves .sha256,
+#                .sha512, .sha1 and .md5 from D1 (decision B18, owner decision 104). OpenVEX is
+#                converted to CSAF and CycloneDX VEX and each is validated (decision V2, owner
+#                decision 45). Then publishes.
+#                A project too large for one release (1,000 assets) is split by part tags
+#                edl/<version>/part-<n> at the same commit, listed in release-parts.txt on the
+#                release branch. The repository maps the parts to one release set.
+#                Who signs (decisions C2 and C5, owner decisions 94 and 98): this job, never the
+#                artefact repository. Now the development key in the release environment, for
+#                development and testing only. At the HSM phase, after the self hosted runners
+#                and the hermetic builds (owner decision 105), the same step signs through an
+#                HSM held key (a cloud key service by GitHub OIDC, or an HSM reachable only from
+#                the dedicated signing runners), before anything is published. Nothing is signed
+#                with the real key until the builds are sealed.
+#                Every file here is signed: the jars and POMs, both SBOMs, the attestations, VEX
+#                (decision O11, owner decision 86). Publishes every file as an asset of an
+#                immutable GitHub release, then tells the
+#                artefact repository (https://maven.enterprisedatalabs.org) through its publish
+#                route with this job's OIDC token. The repository checks GitHub's digest of every
+#                asset and its verifier checks every signature before anything is served.
+#
+# No floating versions (owner rule, 2026-11-25): every action is pinned by full commit SHA (tag in
+# the comment), every tool is downloaded at an exact version and checked against its checksum,
+# every plugin is called by exact coordinates. Dynamic or range versions in the build fail it.
+# Unverified items are marked UNVERIFIED in place.
+name: maven
+
+on:
+  workflow_call:
+    inputs:
+      release:
+        description: Attest, sign and publish. Set by the release tag workflow only.
+        type: boolean
+        default: false
+      publish-to:
+        description: >-
+          repository: assets on an immutable GitHub release, then the publish call to the artefact
+          repository (the default). github-release: the assets only, for a test before the
+          repository exists.
+        type: string
+        default: repository
+      runner:
+        description: >-
+          Runner label of the build jobs (layer-check, build, compare, scan). GitHub hosted by
+          default, so the bootstrap never waits on the self hosted runners (owner decision 97).
+          A self hosted label only from a mirror in the build runner group.
+        type: string
+        default: ubuntu-24.04
+      signing-runner:
+        description: >-
+          Runner label of the attest and release jobs. GitHub hosted until the dedicated signing
+          runner group exists (owner decision 98), never the build runners' label.
+        type: string
+        default: ubuntu-24.04
+
+permissions: {}
+
+env:
+  CYCLONEDX_MAVEN: org.cyclonedx:cyclonedx-maven-plugin:2.9.3
+  VERSIONS_MAVEN: org.codehaus.mojo:versions-maven-plugin:2.25.3
+  # banDynamicVersions fails on version ranges, LATEST, RELEASE and SNAPSHOT dependencies.
+  # Tested from the command line on 2026-11-25 with this version.
+  ENFORCER_MAVEN: org.apache.maven.plugins:maven-enforcer-plugin:3.6.2
+  # Only our signed dependencies (decision C6). Tested 2026-11-25: fails on every artefact not
+  # signed by an allowed key.
+  PGPVERIFY_MAVEN: org.simplify4u.plugins:pgpverify-maven-plugin:1.19.1
+  # Trusted checksums cover what pgpverify cannot see: plugins called by coordinates on the command
+  # line and their dependencies. Decision P5, DECIDED (owner decision 31): pgpverify plus trusted
+  # checksums. Property names tested with Maven 3.9.16.
+  TC: -Daether.trustedChecksumsSource.summaryFile=true -Daether.artifactResolver.postProcessor.trustedChecksums=true -Daether.artifactResolver.postProcessor.trustedChecksums.checksumAlgorithms=SHA-256
+  # The organisation's artefact repository. Builds resolve our builds from its three areas
+  # (decision D16, owner decision 58): /maven2/ built by us, /google/maven2/ Google Assured OSS
+  # builds, /unbuilt/maven2/ upstream binaries with a bug issue.
+  EDL_MAVEN: https://maven.enterprisedatalabs.org
+  MAVEN_URL: https://archive.apache.org/dist/maven/maven-3/3.9.11/binaries/apache-maven-3.9.11-bin.tar.gz
+  MAVEN_SHA512: bcfe4fe305c962ace56ac7b5fc7a08b87d5abd8b7e89027ab251069faebee516b0ded8961445d6d91ec1985dfe30f8153268843c89aa392733d1a3ec956c9978
+  GRYPE_URL: https://github.com/anchore/grype/releases/download/v0.122.1/grype_0.122.1_linux_amd64.tar.gz
+  GRYPE_SHA256: f1ba7e2917ee1395618de20a98da0aa7c0fb1788927797651047c50502a37538
+  OSV_URL: https://github.com/google/osv-scanner/releases/download/v2.7.1/osv-scanner_linux_amd64
+  OSV_SHA256: fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8
+  # OWASP Dependency-Check, the third scanner (decision V8, owner decisions 74 and 75): the CLI
+  # from the project's GitHub release, checked here by SHA-256. Its OpenPGP signature was checked
+  # when it was pinned, with key 259A55407DD6C00299E6607EFFDE55BE73A2D1ED, the one the project
+  # names for all its releases. It runs on the pinned Temurin 21 below. It
+  # reads the organisation's nightly NVD snapshot and never updates, so no mirror holds the NVD key
+  # or talks to NIST. The snapshot's format follows the Dependency-Check version: change both together.
+  DC_VERSION: 13.0.0
+  DC_URL: https://github.com/dependency-check/DependencyCheck/releases/download/v13.0.0/dependency-check-13.0.0-release.zip
+  DC_SHA256: 44d920d1ec03e948df862a253f0912782a31b9beee8a7c8895b9cb95760176ed
+  DC_JDK_URL: https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jdk_x64_linux_hotspot_21.0.13.1_2.tar.gz
+  DC_JDK_SHA256: bb8a93f9ae6e7a693b2b721e85dbeff26ae1a77447985a8d7afcdd9c7cf6222e
+  # A snapshot older than this still scans, and the scan says its data is stale.
+  NVD_MAX_AGE_HOURS: "48"
+  JQ_URL: https://github.com/jqlang/jq/releases/download/jq-1.8.1/jq-linux-amd64
+  JQ_SHA256: 020468de7539ce70ef1bceaf7cde2e8c4f2ca6c3afb84642aabc5c97d9fc2a0d
+  COSIGN_URL: https://github.com/sigstore/cosign/releases/download/v3.1.5/cosign-linux-amd64
+  COSIGN_SHA256: 912502def4baf810eaf36b210a4f51e1da214f9f6d664e2a9a2154cfc67ee0d6
+  # VEX in three formats (decision V2, owner decision 45). Validators pinned from the projects'
+  # GitHub releases (digests recomputed 2026-11-25, not run here). csaf_validator checks the CSAF
+  # JSON schema, the CSAF mandatory tests need a remote validator, not configured (UNVERIFIED
+  # whether one is wanted).
+  CSAF_URL: https://github.com/gocsaf/csaf/releases/download/v3.7.1/csaf-3.7.1-gnulinux-amd64.tar.gz
+  CSAF_SHA256: 110052094c1c37282d2b41f2d9e29140ea76c78c9f410c88b1312b6480c9c48d
+  CYCLONEDX_CLI_URL: https://github.com/CycloneDX/cyclonedx-cli/releases/download/v0.33.1/cyclonedx-linux-x64
+  CYCLONEDX_CLI_SHA256: bfc8b2538da86fe239bc53658bbb63c1c8c510a293c1e6891aa5bea5d3c58746
+  # The OpenVEX converter is not chosen yet (UNVERIFIED which, it may be a small one of our own).
+  # While these two are empty, a release that carries a VEX file fails on purpose.
+  VEX_CONVERTER_URL: ""
+  VEX_CONVERTER_SHA256: ""
+
+jobs:
+  layer-check:
+    runs-on: ${{ inputs.runner }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Upstream tag still points at the pinned commit
+        run: |
+          set -euo pipefail
+          . ./.buildspec
+          got_tag=$(git rev-parse "refs/tags/${gitTag}")
+          got_commit=$(git rev-parse "refs/tags/${gitTag}^{commit}")
+          if [ "$got_tag" != "$upstreamCommit" ] && [ "$got_commit" != "$upstreamCommit" ]; then
+            echo "::error::refs/tags/${gitTag} is ${got_commit}, the manifest pins ${upstreamCommit}. A moved tag is a tamper signal."
+            exit 1
+          fi
+      - name: Only our layer differs from the upstream tag
+        run: |
+          set -euo pipefail
+          . ./.buildspec
+          allowed='^(\.buildspec|CLAUDE\.md|SECURITY\.md|tests-skip\.txt|release-parts\.txt|reproducible-exceptions\.txt|seed-keys-map\.list|trusted-checksums/|patches/|vex/|\.github/)'
+          bad=$(git diff --name-only "refs/tags/${gitTag}" HEAD | grep -Ev "$allowed" || true)
+          if [ -n "$bad" ]; then
+            echo "::error::upstream files changed outside patches/. Carry the change as a patch instead:"
+            echo "$bad"
+            exit 1
+          fi
+      - name: Every patch has its DEP-3 header
+        run: |
+          set -euo pipefail
+          [ -f patches/series ] || exit 0
+          grep -Ev '^[[:space:]]*(#|$)' patches/series | while read -r p; do
+            hdr=$(sed '/^---$/q' "patches/$p")
+            grep -Eq '^(Description|Subject):' <<<"$hdr" || { echo "::error::$p has no Description"; exit 1; }
+            grep -q '^Origin:' <<<"$hdr" || { echo "::error::$p has no Origin"; exit 1; }
+            grep -Eq '^Reason: (security|compatibility|build|reproducibility)' <<<"$hdr" || { echo "::error::$p has no Reason"; exit 1; }
+            grep -Eq '^(Forwarded|Applied-Upstream):' <<<"$hdr" || { echo "::error::$p has neither Forwarded nor Applied-Upstream"; exit 1; }
+            # A patch we wrote is submitted upstream (owner decision 35).
+            if grep -Eq '^Origin:[[:space:]]*vendor' <<<"$hdr" && ! grep -Eq '^Forwarded:[[:space:]]*[a-z]+://' <<<"$hdr"; then
+              echo "::error::$p is ours (Origin: vendor) and needs Forwarded: <link to the upstream submission>"; exit 1
+            fi
+          done
+      - name: Install jq at an exact version, checked by SHA-256
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL -o "$RUNNER_TEMP/bin/jq" "$JQ_URL"
+          echo "$JQ_SHA256  $RUNNER_TEMP/bin/jq" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/bin/jq"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Every VEX statement carries its evidence (owner decision 32)
+        # not_affected: a standard justification AND an impact_statement with the evidence.
+        # affected: an action_statement. Tested with jq 1.8.1 on good and bad samples.
+        run: |
+          set -euo pipefail
+          bad=0
+          while IFS= read -r f; do
+            out=$(jq -r --arg f "$f" '
+              ["component_not_present", "vulnerable_code_not_present", "vulnerable_code_not_in_execute_path",
+               "vulnerable_code_cannot_be_controlled_by_adversary", "inline_mitigations_already_exist"] as $just
+              | def text($x): ($x // "") | type == "string" and test("\\S");
+              if (.statements | type) != "array" then "\($f): no statements array"
+              else .statements | to_entries[] | .key as $i | .value as $s
+                | ($s.vulnerability.name // "statement \($i)") as $v
+                | if ($s.status | IN("not_affected", "affected", "fixed", "under_investigation") | not) then "\($f): \($v): status \($s.status) is not an OpenVEX status"
+                  elif (($s.products // []) | length) == 0 then "\($f): \($v): no products"
+                  elif $s.status == "not_affected" and (($s.justification // "") | IN($just[]) | not) then "\($f): \($v): not_affected needs one of the standard justifications"
+                  elif $s.status == "not_affected" and (text($s.impact_statement) | not) then "\($f): \($v): not_affected needs an impact_statement with the evidence"
+                  elif $s.status == "affected" and (text($s.action_statement) | not) then "\($f): \($v): affected needs an action_statement"
+                  else empty end
+              end' "$f") || out="$f: not valid JSON"
+            if [ -n "$out" ]; then printf '%s\n' "$out" | sed 's/^/::error::/'; bad=1; fi
+          done < <(find vex -name '*.json' 2>/dev/null | sort)
+          exit "$bad"
+      - name: Every exception line names its source (owner decisions 40, 43, 54)
+        # Each non comment line of seed-keys-map.list has a comment line above it:
+        #   # source: google <why>              Google Assured OSS build, also pinned by hash
+        #   # source: bootstrap-once <why>      only on a tool's own mirror (.buildspec edlBuildTool=true)
+        #   # source: unbuilt <bug issue link>  a dependency with no buildable source, a bug
+        # No Maven Central binary is ever a seed.
+        run: |
+          set -euo pipefail
+          [ -f seed-keys-map.list ] || exit 0
+          . ./.buildspec
+          awk -v tool="${edlBuildTool:-false}" '
+            /^[[:space:]]*#[[:space:]]*source:[[:space:]]*google([[:space:]]|$)/ { src = "google"; next }
+            /^[[:space:]]*#[[:space:]]*source:[[:space:]]*bootstrap-once([[:space:]]|$)/ { src = "bootstrap-once"; next }
+            /^[[:space:]]*#[[:space:]]*source:[[:space:]]*unbuilt[[:space:]]+https:\/\/[^[:space:]]+/ { src = "unbuilt"; next }
+            /^[[:space:]]*(#|$)/ { next }
+            {
+              if (src == "") { print "::error::seed-keys-map.list line " NR " has no source comment above it: " $0; bad = 1 }
+              else if (src == "bootstrap-once" && tool != "true") { print "::error::seed-keys-map.list line " NR " is bootstrap-once, allowed only on a build or check tool mirror: " $0; bad = 1 }
+              src = ""
+            }
+            END { exit bad }' seed-keys-map.list
+      - name: Every skipped test names its reason and issue (owner decision 38)
+        # tests-skip.txt: a comment line `# reason: <why> issue: <link>` above each pattern.
+        run: |
+          set -euo pipefail
+          [ -f tests-skip.txt ] || exit 0
+          awk '
+            /^[[:space:]]*#[[:space:]]*reason:[[:space:]]*[^[:space:]].*[[:space:]]issue:[[:space:]]*https:\/\/[^[:space:]]+/ { ok = 1; next }
+            /^[[:space:]]*(#|$)/ { next }
+            { if (!ok) { print "::error::tests-skip.txt line " NR " has no reason and issue link above it: " $0; bad = 1 } ok = 0 }
+            END { exit bad }' tests-skip.txt
+
+  build:
+    needs: layer-check
+    strategy:
+      # Both copies always finish. Copy b ends first, and with fail-fast its failure would cancel
+      # copy a before its tests end and before the first run uploads its checksum record.
+      fail-fast: false
+      matrix:
+        copy: [a, b]
+    runs-on: ${{ inputs.runner }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Read the buildspec
+        id: spec
+        run: |
+          set -euo pipefail
+          . ./.buildspec
+          {
+            echo "jdk=${jdk}"
+            echo "jdk_url=${jdkUrl}"
+            echo "jdk_sha256=${jdkSha256}"
+            echo "tag=${gitTag}"
+            echo "version=${edlVersion}"
+            echo "artefacts=${edlArtefacts}"
+            echo "timestamp=$(git log -1 --format=%cI "refs/tags/${gitTag}")"
+          } >> "$GITHUB_OUTPUT"
+      - name: Install the JDK at the exact version in the buildspec, checked by SHA-256
+        env:
+          JDK_URL: ${{ steps.spec.outputs.jdk_url }}
+          JDK_SHA256: ${{ steps.spec.outputs.jdk_sha256 }}
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "$RUNNER_TEMP/jdk.tar.gz" "$JDK_URL"
+          echo "$JDK_SHA256  $RUNNER_TEMP/jdk.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/jdk" && tar -xzf "$RUNNER_TEMP/jdk.tar.gz" -C "$RUNNER_TEMP/jdk" --strip-components=1
+          echo "JAVA_HOME=$RUNNER_TEMP/jdk" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/jdk/bin" >> "$GITHUB_PATH"
+      - name: Install Maven at an exact version, checked by SHA-512 (never the runner's own Maven)
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "$RUNNER_TEMP/maven.tar.gz" "$MAVEN_URL"
+          echo "$MAVEN_SHA512  $RUNNER_TEMP/maven.tar.gz" | sha512sum -c -
+          mkdir -p "$RUNNER_TEMP/maven" && tar -xzf "$RUNNER_TEMP/maven.tar.gz" -C "$RUNNER_TEMP/maven" --strip-components=1
+          echo "$RUNNER_TEMP/maven/bin" >> "$GITHUB_PATH"
+      - name: Record the runner image (hosted runner images change weekly, this is the build host record)
+        run: mkdir -p out/sbom && echo "${ImageOS:-unknown} ${ImageVersion:-unknown}" > "out/sbom/runner-${{ matrix.copy }}.txt"
+      - name: Check out the upstream tag and apply the patch series
+        env:
+          TAG: ${{ steps.spec.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git worktree add --detach src "refs/tags/${TAG}"
+          # Vendored sources (git submodules, for example lz4 in lz4-java) come from our own mirror of
+          # each, never from upstream at build time. The mirror must exist (mirror-create.sh --plain).
+          if [ -f src/.gitmodules ]; then
+            while read -r key url; do
+              name=$(basename "${url%.git}" | tr '[:upper:]' '[:lower:]')
+              git -C src config "${key%.url}.url" "https://github.com/${GITHUB_REPOSITORY_OWNER}/${name}.git"
+            done < <(git -C src config -f .gitmodules --get-regexp '^submodule\..*\.url$')
+            git -C src submodule update --init --recursive --depth 1   # UNVERIFIED: the pinned commit must be reachable from a mirrored ref
+          fi
+          if [ -f patches/series ]; then
+            grep -Ev '^[[:space:]]*(#|$)' patches/series | while read -r p; do
+              git -C src apply --verbose "../patches/$p"
+            done
+          fi
+      - name: Resolve from the organisation's artefact repository
+        # Maven asks our three areas first, for libraries and for plugins. Until the build tool
+        # layer is released, Maven Central stays reachable so the first run of a mirror can name
+        # everything the build needs, and every file from it is refused by the signature and
+        # checksum checks below unless it is a listed exception. Then the owner sets the
+        # organisation variable EDL_MAVEN_CENTRAL to closed (decision B15, owner decision 101):
+        # a blocked mirror (Maven 3.8.1 and later) answers for every repository but our three, so
+        # nothing comes from Central. Unset means open. Any other value fails the job.
+        # Written from the Maven settings reference, not run against the repository (UNVERIFIED).
+        # The trusted checksum files are named by these ids: checksums-edl.sha256,
+        # checksums-edl-google.sha256, checksums-edl-unbuilt.sha256, checksums-central.sha256.
+        env:
+          CENTRAL: ${{ vars.EDL_MAVEN_CENTRAL }}
+        run: |
+          set -euo pipefail
+          case "${CENTRAL:-open}" in
+            open) mirrors="" ;;
+            closed) mirrors='<mirrors><mirror><id>central-closed</id><mirrorOf>*,!edl,!edl-google,!edl-unbuilt</mirrorOf><url>https://repo.maven.apache.org/maven2</url><blocked>true</blocked></mirror></mirrors>' ;;
+            *) echo "::error::EDL_MAVEN_CENTRAL is '$CENTRAL', use open or closed"; exit 1 ;;
+          esac
+          areas=""
+          for pair in "edl:maven2" "edl-google:google/maven2" "edl-unbuilt:unbuilt/maven2"; do
+            areas="$areas<ID><id>${pair%%:*}</id><url>$EDL_MAVEN/${pair#*:}/</url><releases><enabled>true</enabled></releases><snapshots><enabled>false</enabled></snapshots></ID>"
+          done
+          {
+            echo '<settings xmlns="http://maven.apache.org/SETTINGS/1.2.0">'
+            echo "$mirrors"
+            echo '<profiles><profile><id>edl</id>'
+            echo "<repositories>${areas//ID>/repository>}</repositories>"
+            echo "<pluginRepositories>${areas//ID>/pluginRepository>}</pluginRepositories>"
+            echo '</profile></profiles>'
+            echo '<activeProfiles><activeProfile>edl</activeProfile></activeProfiles>'
+            echo '</settings>'
+          } > "$RUNNER_TEMP/settings.xml"
+          python3 -c 'import sys, xml.dom.minidom; xml.dom.minidom.parse(sys.argv[1])' "$RUNNER_TEMP/settings.xml"
+      - name: Every artefact Maven resolves must match a committed trusted checksum
+        run: |
+          set -euo pipefail
+          base="$GITHUB_WORKSPACE/trusted-checksums"
+          args="-s $RUNNER_TEMP/settings.xml $TC -Daether.trustedChecksumsSource.summaryFile.basedir=$base"
+          if compgen -G "$base/checksums-*.sha256" >/dev/null; then
+            args="$args -Daether.artifactResolver.postProcessor.trustedChecksums.failIfMissing=true"
+          else
+            # First run of a mirror: record, upload, fail. Review the file and commit it by pull request.
+            mkdir -p "$base"
+            args="$args -Daether.artifactResolver.postProcessor.trustedChecksums.record=true"
+            echo "TC_RECORDING=1" >> "$GITHUB_ENV"
+          fi
+          echo "MAVEN_ARGS=$args" >> "$GITHUB_ENV"   # Maven 3.9 adds MAVEN_ARGS to every mvn call
+      - name: Set the release version
+        env:
+          VERSION: ${{ steps.spec.outputs.version }}
+        run: |
+          mvn -B -ntp -f src/pom.xml -Dmaven.repo.local="$RUNNER_TEMP/m2" \
+            "${VERSIONS_MAVEN}:set" -DnewVersion="$VERSION" -DgenerateBackupPoms=false -DprocessAllModules=true
+      - name: Every dependency and plugin is signed by our key, or is a listed exception
+        env:
+          FPR: ${{ vars.EDL_SIGNING_FINGERPRINT }}   # an organisation variable, public (UNVERIFIED that vars reach a called workflow)
+        run: |
+          set -euo pipefail
+          [ -n "$FPR" ] || { echo "::error::organisation variable EDL_SIGNING_FINGERPRINT is not set"; exit 1; }
+          { [ -f seed-keys-map.list ] && grep -Ev '^[[:space:]]*(#|$)' seed-keys-map.list || true; echo "* = 0x$FPR"; } > "$RUNNER_TEMP/keys-map.list"
+          if ! (cd src && mvn -B -ntp -Dmaven.repo.local="$RUNNER_TEMP/m2" "${PGPVERIFY_MAVEN}:check" \
+                -Dpgpverify.keysMapLocation="$RUNNER_TEMP/keys-map.list" -Dpgpverify.verifyPluginDependencies=true \
+                -Dpgpverify.verifyAtypical=true) \
+                > "$RUNNER_TEMP/pgpverify.log" 2>&1; then
+            cat "$RUNNER_TEMP/pgpverify.log"
+            # pgpverify prints the exact keys map line for each artefact it refused. Each must be
+            # built by us first, or be Google's build (source: google, Google's key or noSig,
+            # UNVERIFIED which), a bootstrap-once copy on a tool's own mirror, or an unbuilt file
+            # with its bug issue. Never a Maven Central binary (owner decision 40).
+            { echo '### Refused artefacts: build them first, or list them with their source'; echo '```';
+              grep -E '^[[:space:]]+[^ ]+:[^ ]+:[^ ]+ = 0x[0-9A-Fa-f]+' "$RUNNER_TEMP/pgpverify.log" | sed 's/^[[:space:]]*//' | sort -u;
+              echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::dependencies not signed by our key and not listed as exceptions, see the job summary"
+            # On the first run of a mirror the build goes on, so the checksum record holds every
+            # file the build and the tests resolve. That run still fails at "Stop after recording".
+            [ "${TC_RECORDING:-}" = 1 ] || exit 1
+          fi
+      - name: Build
+        env:
+          TS: ${{ steps.spec.outputs.timestamp }}
+        run: |
+          set -euo pipefail
+          . ./.buildspec
+          # project.build.outputTimestamp from the tag's commit time makes jar entries stable when
+          # the upstream POM does not set it (maven.apache.org/guides/mini/guide-reproducible-builds.html).
+          (cd src && mvn -B -ntp -Dmaven.repo.local="$RUNNER_TEMP/m2" "${ENFORCER_MAVEN}:enforce" -Denforcer.rules=banDynamicVersions)
+          (cd src && bash -c "${command} -Dmaven.repo.local=$RUNNER_TEMP/m2 -Dproject.build.outputTimestamp=$TS") 2>&1 | tee "$RUNNER_TEMP/build.log"
+          # A plugin without a version in the POM is resolved to whatever is newest: a floating version.
+          if grep -E "'build\.plugins\.plugin\.version' for .* is missing" "$RUNNER_TEMP/build.log"; then
+            echo "::error::a plugin has no exact version. Pin it with a patch (Reason: build)."
+            exit 1
+          fi
+      - name: The full upstream test suite (owner decision 38)
+        if: matrix.copy == 'a'
+        run: |
+          set -euo pipefail
+          # verify runs the unit tests and the integration tests. Skips come only from the
+          # mirror's public tests-skip.txt. Surefire ignores its # lines (UNVERIFIED that failsafe
+          # takes the same file through failsafe.excludesFile).
+          skip=()
+          [ -f tests-skip.txt ] && skip=("-Dsurefire.excludesFile=$PWD/tests-skip.txt" "-Dfailsafe.excludesFile=$PWD/tests-skip.txt")
+          (cd src && mvn -B -ntp -fae -Dmaven.repo.local="$RUNNER_TEMP/m2" -Dgpg.skip "${skip[@]}" verify)
+      - name: Collect the outputs
+        env:
+          VERSION: ${{ steps.spec.outputs.version }}
+          ARTEFACTS: ${{ steps.spec.outputs.artefacts }}
+        run: |
+          set -euo pipefail
+          IFS=, read -r -a ids <<<"$ARTEFACTS"
+          for id in "${ids[@]}"; do
+            g=${id%%:*}; a=${id#*:}; d="${g//.//}/$a/$VERSION"
+            [ -d "$RUNNER_TEMP/m2/$d" ] || { echo "::error::$id $VERSION was not installed by the build"; exit 1; }
+            mkdir -p "out/$d"
+            find "$RUNNER_TEMP/m2/$d" -maxdepth 1 -type f ! -name '_remote.repositories' \
+              ! -name '*.lastUpdated' ! -name 'maven-metadata*' -exec cp {} "out/$d/" \;
+          done
+      - name: CycloneDX SBOM with patch pedigree
+        if: matrix.copy == 'a'
+        run: |
+          set -euo pipefail
+          (cd src && mvn -B -ntp -Dmaven.repo.local="$RUNNER_TEMP/m2" "${CYCLONEDX_MAVEN}:makeAggregateBom" \
+            -DoutputFormat=json -DoutputName=bom.cdx -DschemaVersion=1.6)
+          mkdir -p out/sbom
+          python3 - src/target/bom.cdx.json out/sbom/bom.cdx.json <<'PY'
+          import json, os, re, sys
+          bom = json.load(open(sys.argv[1]))
+          patches = []
+          if os.path.exists("patches/series"):
+              for name in [l.strip() for l in open("patches/series") if l.strip() and not l.lstrip().startswith("#")]:
+                  hdr = open(os.path.join("patches", name)).read().split("\n---\n")[0]
+                  origin = re.search(r"^Origin:\s*(\w+)", hdr, re.M)
+                  bugs = re.findall(r"^Bug[\w-]*:\s*(\S+)", hdr, re.M)
+                  patches.append({
+                      "type": "backport" if origin and origin.group(1) in ("upstream", "backport") else "unofficial",
+                      "diff": {"url": "patches/" + name},
+                      "resolves": [{"type": "security" if "Reason: security" in hdr else "defect",
+                                    "id": b.rstrip("/").rsplit("/", 1)[-1], "references": [b]} for b in bugs],
+                  })
+          bom.setdefault("metadata", {}).setdefault("component", {})["pedigree"] = {"patches": patches}
+          # Exceptions (owner decisions 40, 43, 54): every listed line goes into the SBOM with its
+          # source, its key and, where the checksum record has it, the SHA-256 of its jar.
+          sums = []
+          for d in ("trusted-checksums",):
+              if os.path.isdir(d):
+                  for n in sorted(os.listdir(d)):
+                      sums += open(os.path.join(d, n)).read().splitlines()
+          seeds, role = [], None
+          if os.path.exists("seed-keys-map.list"):
+              for line in open("seed-keys-map.list"):
+                  t = line.strip()
+                  m = re.match(r"#\s*source:\s*(\S+)", t)
+                  if m:
+                      role = m.group(1)
+                      continue
+                  if not t or t.startswith("#"):
+                      continue
+                  coord, _, key = t.partition("=")
+                  parts = coord.strip().split(":")
+                  if len(parts) != 3:
+                      continue
+                  g, a, v = parts
+                  c = {"type": "library", "group": g, "name": a, "version": v,
+                       "purl": "pkg:maven/%s/%s@%s" % (g, a, v),
+                       "properties": [{"name": "edl:source", "value": role or "unset"},
+                                      {"name": "edl:key", "value": key.strip()}]}
+                  jar = "/%s/%s/%s-%s.jar" % (a, v, a, v)
+                  for s in sums:
+                      h = re.search(r"\b[0-9a-f]{64}\b", s)
+                      if jar in s and h:
+                          c["hashes"] = [{"alg": "SHA-256", "content": h.group(0)}]
+                          break
+                  seeds.append(c)
+                  role = None
+          tools = bom["metadata"].setdefault("tools", {"components": []})
+          if isinstance(tools, list):
+              tools.extend({"vendor": c["group"], "name": c["name"], "version": c["version"]} for c in seeds)
+          else:
+              tools.setdefault("components", []).extend(seeds)
+          json.dump(bom, open(sys.argv[2], "w"), indent=1)
+          PY
+          # The exception record goes beside the SBOM and is covered by the build attestation.
+          mkdir -p out/sbom/seeds
+          cp seed-keys-map.list out/sbom/seeds/
+          cp trusted-checksums/*.sha256 out/sbom/seeds/ 2>/dev/null || true
+      - name: SPDX SBOM converted from the CycloneDX one (decision O11, owner decision 86)
+        if: matrix.copy == 'a'
+        # The CycloneDX SBOM stays the full record (patch pedigree, seeds). The SPDX 2.3 JSON is
+        # made from it by the pinned cyclonedx-cli, whose convert command documents SPDX JSON 2.3
+        # output (read in its 0.33.1 README, not run here: UNVERIFIED which fields it keeps).
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL -o "$RUNNER_TEMP/bin/cyclonedx" "$CYCLONEDX_CLI_URL"
+          echo "$CYCLONEDX_CLI_SHA256  $RUNNER_TEMP/bin/cyclonedx" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/bin/cyclonedx"
+          "$RUNNER_TEMP/bin/cyclonedx" convert --input-file out/sbom/bom.cdx.json --input-format json \
+            --output-file out/sbom/bom.spdx.json --output-format spdxjson
+          python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); assert d["spdxVersion"] == "SPDX-2.3", d.get("spdxVersion")' out/sbom/bom.spdx.json
+      - name: First run, recorded trusted checksums
+        if: always() && env.TC_RECORDING == '1' && matrix.copy == 'a'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trusted-checksums
+          path: trusted-checksums/
+      - name: Stop after recording
+        if: always() && env.TC_RECORDING == '1'
+        run: |
+          echo "::error::trusted-checksums/ was recorded on this run. Review the artefact, commit it by pull request, rerun."
+          exit 1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: out-${{ matrix.copy }}
+          path: out/
+          retention-days: 7
+
+  compare:
+    needs: build
+    runs-on: ${{ inputs.runner }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: out-*
+      - name: Compare the two builds
+        run: |
+          set -euo pipefail
+          sums() { (cd "$1" && find . -type f ! -path './sbom/*' | sort | xargs sha256sum); }
+          sums out-a > a.sha256
+          sums out-b > b.sha256
+          result=reproducible
+          if ! diff -u a.sha256 b.sha256 > diff.txt; then
+            result=not-reproducible
+            while read -r f; do
+              grep -qxF "$f" reproducible-exceptions.txt 2>/dev/null || { echo "::error::$f differs between the two builds"; exit 1; }
+              echo "::warning::$f differs, listed in reproducible-exceptions.txt"
+            done < <(grep -E '^[-+][0-9a-f]{64} ' diff.txt | awk '{print $2}' | sed 's|^\./||' | sort -u)
+          fi
+          python3 -c 'import json,sys; a=dict(l.split()[::-1] for l in open("a.sha256")); b=dict(l.split()[::-1] for l in open("b.sha256")); json.dump({"_type":"https://in-toto.io/Statement/v1","predicateType":"https://github.com/Enterprisedatalab/ci-workflows/reproducibility/v1","subject":[{"name":k,"digest":{"sha256":v}} for k,v in sorted(a.items())],"predicate":{"result":sys.argv[1],"build_a":a,"build_b":b}}, open("reproducibility.json","w"), indent=1)' "$result"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: reproducibility
+          path: |
+            reproducibility.json
+            a.sha256
+            diff.txt
+          retention-days: 7
+
+  scan:
+    needs: build
+    runs-on: ${{ inputs.runner }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: out-a
+          path: out-a
+      - name: List the VEX statements
+        id: vex
+        run: echo "files=$(find vex -name '*.json' 2>/dev/null | paste -sd, -)" >> "$GITHUB_OUTPUT"
+      - name: Install Grype and OSV-Scanner at exact versions, checked by SHA-256
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL -o "$RUNNER_TEMP/grype.tar.gz" "$GRYPE_URL"
+          echo "$GRYPE_SHA256  $RUNNER_TEMP/grype.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/grype.tar.gz" -C "$RUNNER_TEMP/bin" grype
+          curl -fsSL -o "$RUNNER_TEMP/bin/osv-scanner" "$OSV_URL"
+          echo "$OSV_SHA256  $RUNNER_TEMP/bin/osv-scanner" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/bin/osv-scanner"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Grype, the gate (its vulnerability database is data and is meant to be current)
+        # Threshold: decision P6, DECIDED (owner decision 32): high and critical findings without
+        # a VEX statement fail the run. Medium and low are reported only.
+        env:
+          VEX: ${{ steps.vex.outputs.files }}
+        run: |
+          set -euo pipefail
+          # --vex takes a comma separated list (UNVERIFIED for this grype version)
+          grype sbom:out-a/sbom/bom.cdx.json --fail-on high ${VEX:+--vex "$VEX"} -o json --file grype.json
+      - name: OSV-Scanner, the second opinion
+        if: always()
+        continue-on-error: true
+        # UNVERIFIED for v2: SBOM input through --lockfile with a *.cdx.json name
+        run: osv-scanner scan source --lockfile=out-a/sbom/bom.cdx.json --format=json --output=osv.json
+      - name: Install Dependency-Check, its JDK, cosign and jq at exact versions, checked by SHA-256
+        # Release only (owner decision 75): it scans the artefacts being released.
+        id: dc
+        if: always() && inputs.release
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bin" "$RUNNER_TEMP/dc-jdk"
+          curl -fsSL -o "$RUNNER_TEMP/dc-jdk.tar.gz" "$DC_JDK_URL"
+          echo "$DC_JDK_SHA256  $RUNNER_TEMP/dc-jdk.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/dc-jdk.tar.gz" -C "$RUNNER_TEMP/dc-jdk" --strip-components=1
+          curl -fsSL -o "$RUNNER_TEMP/dc.zip" "$DC_URL"
+          echo "$DC_SHA256  $RUNNER_TEMP/dc.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/dc.zip" -d "$RUNNER_TEMP"
+          curl -fsSL -o "$RUNNER_TEMP/bin/cosign" "$COSIGN_URL"
+          echo "$COSIGN_SHA256  $RUNNER_TEMP/bin/cosign" | sha256sum -c -
+          curl -fsSL -o "$RUNNER_TEMP/bin/jq" "$JQ_URL"
+          echo "$JQ_SHA256  $RUNNER_TEMP/bin/jq" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/bin/cosign" "$RUNNER_TEMP/bin/jq"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: The organisation's NVD snapshot, checked by SHA-256 and by our cosign key
+        # One job in the organisation downloads the NVD each night, in the public nvd-snapshots
+        # repository. Here no key and no request to NIST: the newest release of nvd-snapshots for
+        # this Dependency-Check version, its signed snapshot.json, the file's SHA-256 and cosign bundle.
+        id: nvd
+        if: always() && inputs.release && steps.dc.outcome == 'success'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COSIGN_PUB: ${{ vars.EDL_COSIGN_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          snaps="$GITHUB_REPOSITORY_OWNER/nvd-snapshots"
+          d="$RUNNER_TEMP/nvd" && mkdir -p "$d"
+          printf '%s\n' "$COSIGN_PUB" > "$RUNNER_TEMP/cosign.pub"
+          # The newest snapshot of this Dependency-Check version, then that exact tag only.
+          gh api "repos/$snaps/releases?per_page=50" > "$d/releases.json"
+          tag=$(jq -r --arg p "nvd-$DC_VERSION-" '[.[] | select(.draft == false and (.tag_name | startswith($p)))] | sort_by(.published_at) | last | .tag_name // empty' "$d/releases.json")
+          [ -n "$tag" ] || { echo "::warning::no NVD snapshot for Dependency-Check $DC_VERSION in $snaps"; exit 1; }
+          digest=$(jq -r --arg t "$tag" '.[] | select(.tag_name == $t) | .assets[] | select(.name == "odc-data.tar.gz") | .digest' "$d/releases.json")
+          gh release download "$tag" --repo "$snaps" --dir "$d" --pattern 'odc-data.tar.gz' --pattern 'odc-data.tar.gz.sigstore.json' \
+            --pattern 'snapshot.json' --pattern 'snapshot.json.sigstore.json'
+          cosign verify-blob --key "$RUNNER_TEMP/cosign.pub" --bundle "$d/snapshot.json.sigstore.json" "$d/snapshot.json"
+          cosign verify-blob --key "$RUNNER_TEMP/cosign.pub" --bundle "$d/odc-data.tar.gz.sigstore.json" "$d/odc-data.tar.gz"
+          want=$(jq -r .sha256 "$d/snapshot.json")
+          [ "${digest#sha256:}" = "$want" ] || { echo "::warning::GitHub's digest of $tag differs from its signed snapshot.json"; exit 1; }
+          echo "$want  $d/odc-data.tar.gz" | sha256sum -c -
+          created=$(jq -r .created "$d/snapshot.json")
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          mkdir -p "$RUNNER_TEMP/dc-data" && tar -xzf "$d/odc-data.tar.gz" -C "$RUNNER_TEMP/dc-data"
+          age=$(( ($(date -u +%s) - $(date -u -d "$created" +%s)) / 3600 ))
+          echo "age_hours=$age" >> "$GITHUB_OUTPUT"
+          if [ "$age" -gt "$NVD_MAX_AGE_HOURS" ]; then
+            echo "::warning::the NVD snapshot is $age hours old (limit $NVD_MAX_AGE_HOURS), the Dependency-Check findings use stale data"
+            echo "stale=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: OWASP Dependency-Check, the third opinion (reported, not a gate, decision V9)
+        if: always() && inputs.release && steps.nvd.outcome == 'success'
+        continue-on-error: true
+        env:
+          # The CLI sends usage telemetry unless one of these is the word true (read in 13.0.0).
+          SCARF_NO_ANALYTICS: "true"
+          DO_NOT_TRACK: "true"
+          AGE: ${{ steps.nvd.outputs.age_hours }}
+          STALE: ${{ steps.nvd.outputs.stale }}
+        run: |
+          set -euo pipefail
+          # Its suppression file is generated from vex/ on every run and never committed, so the
+          # OpenVEX files stay the one record (decision V8). A not_affected or fixed statement
+          # suppresses its vulnerability name and every alias for the exact product purl. A
+          # not_affected statement on an upstream purl also covers our -0.edl.N builds of it.
+          python3 - vex "$RUNNER_TEMP/dc-suppressions.xml" <<'PY'
+          import glob, json, os, re, sys
+          from xml.sax.saxutils import escape
+          rules = set()
+          for path in sorted(glob.glob(os.path.join(sys.argv[1], "**", "*.json"), recursive=True)):
+              try:
+                  doc = json.load(open(path))
+              except (OSError, ValueError):
+                  continue  # layer-check refuses a broken VEX file
+              for st in doc.get("statements", []):
+                  status = st.get("status")
+                  if status not in ("not_affected", "fixed"):
+                      continue
+                  vul = st.get("vulnerability", {})
+                  names = [n for n in [vul.get("name", "")] + list(vul.get("aliases", [])) if n]
+                  for prod in st.get("products", []):
+                      purl = prod.get("@id", "") if isinstance(prod, dict) else str(prod)
+                      if not purl.startswith("pkg:"):
+                          continue
+                      if status == "not_affected" and "-0.edl." not in purl:
+                          match, regex = "^" + re.escape(purl) + r"(-0\.edl\.[0-9]+)?$", "true"
+                      else:
+                          match, regex = purl, "false"
+                      for n in names:
+                          rules.add((match, regex, n, " ".join(filter(None, [status, st.get("justification")])) + ", " + path))
+          with open(sys.argv[2], "w") as f:
+              f.write('<?xml version="1.0" encoding="UTF-8"?>\n')
+              f.write('<suppressions xmlns="https://jeremylong.github.io/DependencyCheck/dependency-suppression.1.4.xsd">\n')
+              for match, regex, n, note in sorted(rules):
+                  f.write('  <suppress>\n    <notes>%s</notes>\n    <packageUrl regex="%s">%s</packageUrl>\n'
+                          '    <vulnerabilityName>%s</vulnerabilityName>\n  </suppress>\n' % (escape(note), regex, escape(match), escape(n)))
+              f.write("</suppressions>\n")
+          print("suppressions from VEX: %d" % len(rules))
+          PY
+          rc=0
+          JAVA_HOME="$RUNNER_TEMP/dc-jdk" "$RUNNER_TEMP/dependency-check/bin/dependency-check.sh" \
+            --noupdate --disableVersionCheck --disableOssIndex --data "$RUNNER_TEMP/dc-data" \
+            --suppression "$RUNNER_TEMP/dc-suppressions.xml" --project "$GITHUB_REPOSITORY $GITHUB_REF_NAME" \
+            --scan 'out-a/**/*.jar' --exclude '**/*-sources.jar' --exclude '**/*-javadoc.jar' --exclude '**/sbom/**' \
+            --format JSON --format HTML --out dc-report > dc.log 2>&1 || rc=$?
+          grep -E '^\[(INFO|WARN|ERROR)\]' dc.log | tail -n 30 || true
+          [ -f dc-report/dependency-check-report.json ] || { echo "::warning::Dependency-Check wrote no report (exit $rc)"; exit 1; }
+          cp dc-report/dependency-check-report.json dependency-check.json
+          {
+            echo "### OWASP Dependency-Check $DC_VERSION (reported, not a gate, decision V9)"
+            echo "NVD snapshot age: ${AGE:-unknown} hours${STALE:+, STALE (limit $NVD_MAX_AGE_HOURS hours)}"
+            echo '```'
+            jq -r '[.dependencies[] | .vulnerabilities[]? | (.severity // "UNKNOWN" | ascii_upcase)]
+              | group_by(.) | map("\(.[0]): \(length)") | .[]' dependency-check.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          high=$(jq '[.dependencies[] | .vulnerabilities[]? | select((.severity // "" | ascii_upcase) | IN("HIGH", "CRITICAL"))] | length' dependency-check.json)
+          [ "$high" -eq 0 ] || echo "::warning::Dependency-Check reports $high high or critical findings with no VEX statement. Triage them like any finding, they do not fail the release (decision V9)."
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: scans
+          path: |
+            grype.json
+            osv.json
+            dependency-check.json
+            dc-report/dependency-check-report.html
+          retention-days: 30
+
+  attest:
+    if: inputs.release
+    needs: [compare, scan]
+    runs-on: ${{ inputs.signing-runner }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: out-a
+          path: out-a
+      - id: provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            out-a/**/*.jar
+            out-a/**/*.pom
+            out-a/sbom/bom.cdx.json
+            out-a/sbom/bom.spdx.json
+            out-a/sbom/seeds/*
+      - id: sbom-cdx
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-path: |
+            out-a/**/*.jar
+            out-a/**/*.pom
+          sbom-path: out-a/sbom/bom.cdx.json
+      - id: sbom-spdx
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-path: |
+            out-a/**/*.jar
+            out-a/**/*.pom
+          sbom-path: out-a/sbom/bom.spdx.json
+      - name: Keep the signed in-toto statements with the release
+        env:
+          PROVENANCE: ${{ steps.provenance.outputs.bundle-path }}
+          SBOM_CDX: ${{ steps.sbom-cdx.outputs.bundle-path }}
+          SBOM_SPDX: ${{ steps.sbom-spdx.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          mkdir -p attestations
+          cp "$PROVENANCE" attestations/provenance.sigstore.json
+          cp "$SBOM_CDX" attestations/sbom-cdx.sigstore.json
+          cp "$SBOM_SPDX" attestations/sbom-spdx.sigstore.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: attestations
+          path: attestations/
+          retention-days: 7
+
+  release:
+    if: inputs.release
+    needs: attest
+    runs-on: ${{ inputs.signing-runner }}
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: in
+      - name: Check the bytes are the ones built and compared
+        run: |
+          set -euo pipefail
+          (cd in/out-a && sha256sum -c ../reproducibility/a.sha256)
+      - name: Install cosign and jq at exact versions, checked by SHA-256
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL -o "$RUNNER_TEMP/bin/cosign" "$COSIGN_URL"
+          echo "$COSIGN_SHA256  $RUNNER_TEMP/bin/cosign" | sha256sum -c -
+          curl -fsSL -o "$RUNNER_TEMP/bin/jq" "$JQ_URL"
+          echo "$JQ_SHA256  $RUNNER_TEMP/bin/jq" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/bin/cosign" "$RUNNER_TEMP/bin/jq"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: VEX in three formats, each validated (decision V2, owner decision 45)
+        # OpenVEX is the source. CSAF VEX and CycloneDX VEX are generated from it and each is
+        # validated against its official schema. An invalid output fails the release.
+        run: |
+          set -euo pipefail
+          mapfile -t vex < <(find vex -name '*.openvex.json' 2>/dev/null | sort)
+          [ "${#vex[@]}" -gt 0 ] || exit 0
+          mkdir -p dist/vex
+          [ -n "$VEX_CONVERTER_URL" ] || { echo "::error::no OpenVEX converter is pinned yet (decision V2), so a release with a VEX file cannot pass"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL -o "$RUNNER_TEMP/bin/vex-convert" "$VEX_CONVERTER_URL"
+          echo "$VEX_CONVERTER_SHA256  $RUNNER_TEMP/bin/vex-convert" | sha256sum -c -
+          curl -fsSL -o "$RUNNER_TEMP/csaf.tar.gz" "$CSAF_URL"
+          echo "$CSAF_SHA256  $RUNNER_TEMP/csaf.tar.gz" | sha256sum -c -
+          # The archive holds one top folder with bin-linux-amd64/csaf_validator (UNVERIFIED layout).
+          tar -xzf "$RUNNER_TEMP/csaf.tar.gz" -C "$RUNNER_TEMP" --strip-components=1
+          curl -fsSL -o "$RUNNER_TEMP/bin/cyclonedx" "$CYCLONEDX_CLI_URL"
+          echo "$CYCLONEDX_CLI_SHA256  $RUNNER_TEMP/bin/cyclonedx" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/bin/vex-convert" "$RUNNER_TEMP/bin/cyclonedx"
+          for f in "${vex[@]}"; do
+            base=dist/vex/$(basename "${f%.openvex.json}")
+            cp "$f" "$base.openvex.json"
+            # The call form follows the converter once it is chosen (UNVERIFIED).
+            "$RUNNER_TEMP/bin/vex-convert" csaf "$f" > "$base.csaf.json"
+            "$RUNNER_TEMP/bin/vex-convert" cyclonedx "$f" > "$base.cdx.json"
+            # csaf_validator sets the value 4 in its exit code when no remote validator is
+            # configured, so a schema only check ignores it (check against its 3.7.1 help).
+            rc=0
+            "$RUNNER_TEMP/bin-linux-amd64/csaf_validator" "$base.csaf.json" || rc=$?
+            [ $(( rc & ~4 )) -eq 0 ] || { echo "::error::$base.csaf.json is not valid CSAF"; exit 1; }
+            "$RUNNER_TEMP/bin/cyclonedx" validate --input-file "$base.cdx.json" --input-format json \
+              --input-version v1_6 --fail-on-errors
+          done
+      - name: Sign with the organisation keys (development keys for now)
+        env:
+          PGP_KEY: ${{ secrets.EDL_SIGNING_PGP_KEY }}        # the development key has no passphrase (D5)
+          EDL_COSIGN_KEY: ${{ secrets.EDL_SIGNING_COSIGN_KEY }} # cosign development key, empty password
+          FPR: ${{ vars.EDL_SIGNING_FINGERPRINT }}
+          COSIGN_PUB: ${{ vars.EDL_COSIGN_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          [ -n "$EDL_COSIGN_KEY" ] && [ -n "$COSIGN_PUB" ] || { echo "::error::the cosign key or EDL_COSIGN_PUBLIC_KEY is not set"; exit 1; }
+          export GNUPGHOME="$RUNNER_TEMP/gnupg" COSIGN_PASSWORD=""
+          install -d -m 700 "$GNUPGHOME"
+          gpg --batch --import <<<"$PGP_KEY"
+          mkdir -p dist
+          cp -R in/out-a/. dist/
+          cp in/reproducibility/reproducibility.json in/scans/*.json dist/sbom/ 2>/dev/null || true
+          mkdir -p dist/attestations
+          cp in/attestations/*.sigstore.json dist/attestations/
+          printf 'OpenPGP fingerprint: %s\n\ncosign public key:\n%s\n' "$FPR" "$COSIGN_PUB" > dist/KEYS.txt
+          # No checksum file is ever an asset (decision B18, owner decision 104). The four checksums
+          # go in the publish manifest and the repository answers them from D1.
+          find dist -type f \( -name '*.md5' -o -name '*.sha1' -o -name '*.sha256' -o -name '*.sha512' \) -delete
+          mapfile -t files < <(find dist -type f | sort)
+          for f in "${files[@]}"; do
+            gpg --batch --yes --armor --detach-sign "$f"
+            # A Sigstore bundle per file, logged in the public Rekor (owner decision 29). Flags checked
+            # in `cosign sign-blob --help` of 3.1.5: there is no flag to skip the log, which is wanted.
+            # Not run, because a run writes a public log entry (UNVERIFIED end to end).
+            cosign sign-blob --yes --key env://EDL_COSIGN_KEY --bundle "$f.sigstore.json" "$f"
+          done
+          rm -rf "$GNUPGHOME"
+      - name: Which release this tag is, the version and the part
+        id: part
+        # edl/<version> is part 1. edl/<version>/part-<n>, n from 2, is part n of the same release
+        # set, tagged by the owner at the same commit (decision B18, owner decision 104).
+        run: |
+          set -euo pipefail
+          tag=$GITHUB_REF_NAME
+          base=$tag
+          part=1
+          if [[ "$tag" =~ ^(edl/[^/]+)/part-([1-9][0-9]*)$ ]]; then
+            base=${BASH_REMATCH[1]}
+            part=${BASH_REMATCH[2]}
+            [ "$part" -ge 2 ] || { echo "::error::a part tag starts at part-2, edl/<version> is part 1"; exit 1; }
+          fi
+          [[ "$base" =~ ^edl/[^/]+$ ]] || { echo "::error::$tag is not edl/<version> or edl/<version>/part-<n>"; exit 1; }
+          . ./.buildspec
+          [ "$base" = "edl/${edlVersion}" ] || { echo "::error::the tag names ${base#edl/}, .buildspec says ${edlVersion}"; exit 1; }
+          if [ "$part" -gt 1 ]; then
+            [ -f release-parts.txt ] || { echo "::error::$tag is a part tag, but release-parts.txt is missing on this branch"; exit 1; }
+            # The part must be built from the commit that edl/<version> names.
+            main=$(git ls-remote --tags "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/$base" "refs/tags/$base^{}" \
+              | awk '{ c[$2] = $1 } END { t = "refs/tags/" b; print (c[t "^{}"] != "" ? c[t "^{}"] : c[t]) }' b="$base")
+            [ "$main" = "$GITHUB_SHA" ] || { echo "::error::$base is at '${main}', this part tag at $GITHUB_SHA. Tag both at the same commit."; exit 1; }
+          fi
+          { echo "part=$part"; echo "set=$base"; } >> "$GITHUB_OUTPUT"
+      - name: Publish the assets on an immutable release, then tell the repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ inputs.publish-to }}
+          REPOSITORY: https://maven.enterprisedatalabs.org
+          PART: ${{ steps.part.outputs.part }}
+        run: |
+          set -euo pipefail
+          case "$TARGET" in repository|github-release) ;; *) echo "::error::unknown publish-to: $TARGET"; exit 1 ;; esac
+          # One asset per file: the artefact, its .asc and its .sigstore.json. Maven layout files
+          # keep their own names, which start with artifactId-version, so they cannot collide inside
+          # one release. Everything else (the SBOM, the reproducibility statement, KEYS.txt) gets a
+          # prefix by folder and goes in part 1 only.
+          # Parts: each line of release-parts.txt is "<n> <glob>", n from 2, the glob over the Maven
+          # layout path (group/path/artifactId/version/file), and * also matches /. A file no line
+          # names is in part 1.
+          # A version directory (one groupId, artifactId and version) must sit whole in one part.
+          rules=()
+          if [ -f release-parts.txt ]; then
+            while read -r n glob; do
+              [[ "$n" =~ ^[1-9][0-9]*$ ]] && [ "$n" -ge 2 ] && [ -n "$glob" ] || {
+                echo "::error::release-parts.txt: '$n $glob' is not '<n from 2> <glob>'"; exit 1; }
+              rules+=("$n" "$glob")
+            done < <(grep -Ev '^[[:space:]]*(#|$)' release-parts.txt)
+          fi
+          part_of() { # Maven layout path
+            local i
+            for ((i = 0; i < ${#rules[@]}; i += 2)); do
+              # shellcheck disable=SC2053 # the glob is matched as a pattern on purpose
+              [[ "$1" == ${rules[i+1]} ]] && { echo "${rules[i]}"; return; }
+            done
+            echo 1
+          }
+          mkdir -p assets
+          : > layout.tsv
+          : > gav-parts.txt
+          while IFS= read -r f; do
+            rel=${f#dist/}
+            case "$rel" in
+              sbom/*|vex/*|attestations/*) name="${rel%%/*}-$(basename "$rel")"; p=1 ;;
+              */*/*/*) name=$(basename "$rel"); p=$(part_of "$rel"); printf '%s %s\n' "$(dirname "$rel")" "$p" >> gav-parts.txt ;;
+              *) name="$rel"; p=1 ;;
+            esac
+            [ "$p" = "$PART" ] || continue
+            [ ! -e "assets/$name" ] || { echo "::error::two files map to the asset name $name"; exit 1; }
+            cp "$f" "assets/$name"
+            printf '%s\t%s\n' "$rel" "$name" >> layout.tsv
+          done < <(find dist -type f | sort)
+          split=$(sort -u gav-parts.txt | awk '{ n[$1]++ } END { for (d in n) if (n[d] > 1) print d }')
+          [ -z "$split" ] || { echo "::error::release-parts.txt splits a version directory across parts: $split"; exit 1; }
+          [ -s layout.tsv ] || { echo "::error::part $PART holds no file, check release-parts.txt"; exit 1; }
+          [ "$(wc -l < layout.tsv)" -le 1000 ] || {
+            echo "::error::more than 1000 assets in this release. Split the project with release-parts.txt and part tags edl/<version>/part-<n>"; exit 1; }
+          # Immutable releases are on for the organisation. Assets are added to a draft, and the
+          # release is published once, which locks the assets and the tag.
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --prerelease \
+            --title "$GITHUB_REF_NAME" \
+            --notes "Built from source with the patch series on this branch. Signed with DEVELOPMENT keys, listed in KEYS.txt. Not for production. Served by ${REPOSITORY}."
+          (cd assets && find . -type f -print0 | xargs -0 gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY")
+          gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME" > release.json
+          [ "$(jq -r .immutable release.json)" = "true" ] || { echo "::error::the release is not immutable, turn on immutable releases for the organisation"; exit 1; }
+          [ "$TARGET" = repository ] || exit 0
+          # The publish manifest: every Maven layout file of this release with its asset id and
+          # four checksums. Signatures (.asc, .sigstore.json) are files of their own. Checksum
+          # files are not: the repository answers .sha256, .sha512, .sha1 and .md5 from these.
+          : > files.jsonl
+          while IFS=$'\t' read -r rel name; do
+            case "$rel" in */*/*/*) ;; *) continue ;; esac
+            case "$rel" in sbom/*|vex/*|attestations/*) continue ;; esac
+            id=$(jq -r --arg n "$name" '.assets[] | select(.name == $n) | .id' release.json)
+            [ -n "$id" ] || { echo "::error::asset $name is missing from the release"; exit 1; }
+            jq -cn --arg path "/maven2/$rel" --arg name "$name" --argjson id "$id" \
+              --argjson size "$(stat -c %s "assets/$name")" \
+              --arg sha256 "$(sha256sum "assets/$name" | cut -d' ' -f1)" \
+              --arg sha512 "$(sha512sum "assets/$name" | cut -d' ' -f1)" \
+              --arg sha1 "$(sha1sum "assets/$name" | cut -d' ' -f1)" \
+              --arg md5 "$(md5sum "assets/$name" | cut -d' ' -f1)" \
+              '{path: $path, asset_name: $name, asset_id: $id, size: $size, sha256: $sha256, sha512: $sha512, sha1: $sha1, md5: $md5}' >> files.jsonl
+          done < layout.tsv
+          jq -n --arg repo "$GITHUB_REPOSITORY" --arg tag "$GITHUB_REF_NAME" --argjson id "$(jq .id release.json)" \
+            --slurpfile files files.jsonl '{repository: $repo, tag: $tag, release_id: $id, files: $files}' > manifest.json
+          token=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$REPOSITORY" | jq -r .value)
+          echo "::add-mask::$token"
+          code=$(curl -sS -o publish.json -w '%{http_code}' -X POST -H "Authorization: Bearer $token" \
+            -H "Content-Type: application/json" --data @manifest.json "$REPOSITORY/api/v1/publish")
+          { echo "### Publish: HTTP $code"; echo '```'; cat publish.json; echo; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          [ "$code" = 200 ] || { echo "::error::the repository refused the upload, see the job summary"; exit 1; }
