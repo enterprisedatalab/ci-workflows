@@ -16,12 +16,11 @@
 #   release      after the owner approves the `release` environment (release only): per file an
 #                OpenPGP .asc by the organisation key and a cosign bundle by the organisation's
 #                cosign key, logged in the public Rekor transparency log (decision P3, DECIDED,
-#                owner decision 29). No checksum files: the job sends the SHA-256, SHA-512, SHA-1
-#                and MD5 of every file in the publish manifest, and the repository serves .sha256,
-#                .sha512, .sha1 and .md5 from D1 (decision B18, owner decision 104). OpenVEX is
+#                owner decision 29). Then the four checksum files (.md5, .sha1, .sha256, .sha512) of every
+#                file, signatures included (owner decision 130). OpenVEX is
 #                converted to CSAF and CycloneDX VEX and each is validated (decision V2, owner
 #                decision 45). Then publishes.
-#                A project too large for one release (1,000 assets) is split by part tags
+#                A project with more than 5,000 files is split by part tags
 #                edl/<version>/part-<n> at the same commit, listed in release-parts.txt on the
 #                release branch. The repository maps the parts to one release set.
 #                Who signs (decisions C2 and C5, owner decisions 94 and 98): this job, never the
@@ -32,11 +31,15 @@
 #                the dedicated signing runners), before anything is published. Nothing is signed
 #                with the real key until the builds are sealed.
 #                Every file here is signed: the jars and POMs, both SBOMs, the attestations, VEX
-#                (decision O11, owner decision 86). Publishes every file as an asset of an
-#                immutable GitHub release, then tells the
-#                artefact repository (https://maven.enterprisedatalabs.org) through its publish
-#                route with this job's OIDC token. The repository checks GitHub's digest of every
-#                asset and its verifier checks every signature before anything is served.
+#                (decision O11, owner decision 86). Publishes to the artefact repository
+#                (https://maven.enterprisedatalabs.org): the manifest with this job's OIDC token,
+#                then every file with its four checksum files through one-off upload links into its
+#                private staging store, then the completion, which starts its verifier. The
+#                verifier checks every checksum file and signature; the owner then promotes the
+#                release into the served store. The SBOMs, VEX, attestations and KEYS.txt go into
+#                the release's own folder there. The GitHub release of the tag carries no file:
+#                GitHub's own source download only. Every download from the repository needs a token: the
+#                build job gets one for its OIDC token (2 hours, up to 6 by the input).
 #
 # No floating versions (owner rule, 2026-11-25): every action is pinned by full commit SHA (tag in
 # the comment), every tool is downloaded at an exact version and checked against its checksum,
@@ -53,11 +56,17 @@ on:
         default: false
       publish-to:
         description: >-
-          repository: assets on an immutable GitHub release, then the publish call to the artefact
-          repository (the default). github-release: the assets only, for a test before the
-          repository exists.
+          repository: upload to the artefact repository, then the GitHub release (the default).
+          github-release: the GitHub release only, nothing uploaded, for a test without the
+          repository.
         type: string
         default: repository
+      download-token-hours:
+        description: >-
+          How long the build's download token for the artefact repository lasts, 1 to 6 hours. A
+          mirror with a long build asks for more.
+        type: number
+        default: 2
       runner:
         description: >-
           Runner label of the build jobs (layer-check, build, compare, scan). GitHub hosted by
@@ -75,7 +84,10 @@ on:
 permissions: {}
 
 env:
-  EDL_MAVEN: https://maven.enterprisedatalabs.org
+  # The organisation's artefact repository. A mirror (or the organisation) that sets the variable
+  # EDL_REPOSITORY to dev builds and publishes against the dev app on enterprisedatalabs.dev, with
+  # its own database and buckets. Any other value, or none, is production.
+  EDL_MAVEN: ${{ vars.EDL_REPOSITORY == 'dev' && 'https://maven.enterprisedatalabs.dev' || 'https://maven.enterprisedatalabs.org' }}
   CYCLONEDX_GRADLE: org.cyclonedx:cyclonedx-gradle-plugin:3.6.1   # UNVERIFIED plugin class name in 3.x
   GRYPE_URL: https://github.com/anchore/grype/releases/download/v0.122.1/grype_0.122.1_linux_amd64.tar.gz
   GRYPE_SHA256: f1ba7e2917ee1395618de20a98da0aa7c0fb1788927797651047c50502a37538
@@ -232,6 +244,7 @@ jobs:
     runs-on: ${{ inputs.runner }}
     permissions:
       contents: read
+      id-token: write   # only for the download token of the artefact repository, see that step
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -314,6 +327,29 @@ jobs:
       - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
         with:
           cache-disabled: true    # a cache would let build a feed build b
+      - name: A download token for the organisation's artefact repository
+        # Every download from the artefact repository needs a token. This job's GitHub OIDC token
+        # (it lives minutes) is traded for a read only download token that lasts the job. It is
+        # masked and kept only in the job's environment, where the build tool reads it, never in a
+        # file. The build's own code can read it too: it reads only what any token reads. Hence
+        # id-token: write on this job; the repository's publish rule still needs the release
+        # environment, which this job does not have (UNVERIFIED by a run). Owner question before
+        # production (2026-12-03): keep this, or hand the token over encrypted from a job of its own.
+        env:
+          HOURS: ${{ inputs.download-token-hours }}
+        run: |
+          set -euo pipefail
+          [[ "$HOURS" =~ ^[1-6]$ ]] || { echo "::error::download-token-hours must be 1 to 6"; exit 1; }
+          oidc=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$EDL_MAVEN" | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["value"])')
+          echo "::add-mask::$oidc"
+          token=$(curl -fsS -X POST -H "Authorization: Bearer $oidc" -H "Content-Type: application/json" \
+            --data "{\"hours\": $HOURS}" "$EDL_MAVEN/api/v1/token" \
+            | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["token"])')
+          echo "::add-mask::$token"
+          # The form Maven and Gradle send it in is masked too, should a debug log print a header.
+          echo "::add-mask::$(printf 'ci:%s' "$token" | base64 -w0)"
+          echo "EDL_DOWNLOAD_TOKEN=$token" >> "$GITHUB_ENV"
       - name: Write the init script (our repository, SBOM plugin and reproducible archives, upstream build files stay untouched)
         # Every build, its plugins and this script's own classpath resolve from our three areas
         # first (decisions B2 and B10, owner decisions 40 and 58). Until the build tool layer is
@@ -335,11 +371,12 @@ jobs:
           mkdir -p "$RUNNER_TEMP/gradle-init"
           cat > "$RUNNER_TEMP/gradle-init/edl.gradle" <<EOF
           initscript {
-            // This block is compiled on its own, so it names the areas again.
+            // This block is compiled on its own, so it names the areas again. The download token
+            // comes from the job's environment, sent with the first request (basic, preemptive).
             repositories {
-              maven { url = "${EDL_MAVEN}/maven2/" }
-              maven { url = "${EDL_MAVEN}/google/maven2/" }
-              maven { url = "${EDL_MAVEN}/unbuilt/maven2/" }
+              maven { url = "${EDL_MAVEN}/maven2/"; credentials { username = "ci"; password = System.getenv("EDL_DOWNLOAD_TOKEN") }; authentication { basic(BasicAuthentication) } }
+              maven { url = "${EDL_MAVEN}/google/maven2/"; credentials { username = "ci"; password = System.getenv("EDL_DOWNLOAD_TOKEN") }; authentication { basic(BasicAuthentication) } }
+              maven { url = "${EDL_MAVEN}/unbuilt/maven2/"; credentials { username = "ci"; password = System.getenv("EDL_DOWNLOAD_TOKEN") }; authentication { basic(BasicAuthentication) } }
               if ("${central}" == "open") { gradlePluginPortal() }
             }
             dependencies { classpath "${CYCLONEDX_GRADLE}" }
@@ -349,7 +386,7 @@ jobs:
           // Our areas first in a repository list. When closed, every other repository is removed,
           // the ones the build declares later included.
           def edlRepositories = { RepositoryHandler handler, boolean portal ->
-            edlAreas.each { area -> handler.maven { url = area } }
+            edlAreas.each { area -> handler.maven { url = area; credentials { username = "ci"; password = System.getenv("EDL_DOWNLOAD_TOKEN") }; authentication { basic(BasicAuthentication) } } }
             if (edlClosed) {
               handler.all { ArtifactRepository repo ->
                 if (!(repo instanceof MavenArtifactRepository) || !edlAreas.contains(repo.url.toString())) {
@@ -902,8 +939,9 @@ jobs:
           mkdir -p dist/attestations
           cp in/attestations/*.sigstore.json dist/attestations/
           printf 'OpenPGP fingerprint: %s\n\ncosign public key:\n%s\n' "$FPR" "$COSIGN_PUB" > dist/KEYS.txt
-          # No checksum file is ever an asset (decision B18, owner decision 104). The four checksums
-          # go in the publish manifest and the repository answers them from D1.
+          # The build's own checksum files are dropped here. The publish step makes the four of every
+          # file afresh, signatures included, as files beside them (owner decision 130). Checksum
+          # files are not signed (Maven Central's convention).
           find dist -type f \( -name '*.md5' -o -name '*.sha1' -o -name '*.sha256' -o -name '*.sha512' \) -delete
           mapfile -t files < <(find dist -type f | sort)
           for f in "${files[@]}"; do
@@ -939,23 +977,33 @@ jobs:
             [ "$main" = "$GITHUB_SHA" ] || { echo "::error::$base is at '${main}', this part tag at $GITHUB_SHA. Tag both at the same commit."; exit 1; }
           fi
           { echo "part=$part"; echo "set=$base"; } >> "$GITHUB_OUTPUT"
-      - name: Publish the assets on an immutable release, then tell the repository
+      - name: Publish to the artefact repository through one-off upload links, then the GitHub release
+        # The artefact repository keeps every released file in a private store under its real path
+        # and serves it only with a token (owner decisions 128 and 130). This job never holds a
+        # storage key: it makes the four checksum files of every file, posts the list of paths, gets
+        # one-off upload links into the staging store (at most 100 a call, 15 minutes each), PUTs
+        # the files and completes the upload, which starts the repository's verifier. The owner then
+        # promotes the release. A rerun of the tag replaces its own unfinished upload; once complete,
+        # the repository answers 409 "exists" naming this release, which is fine here. The GitHub
+        # release carries no file: only GitHub's own source download of the tag.
         env:
           GH_TOKEN: ${{ github.token }}
           TARGET: ${{ inputs.publish-to }}
-          REPOSITORY: https://maven.enterprisedatalabs.org
+          REPOSITORY: ${{ env.EDL_MAVEN }}
           PART: ${{ steps.part.outputs.part }}
+          SET: ${{ steps.part.outputs.set }}
         run: |
           set -euo pipefail
           case "$TARGET" in repository|github-release) ;; *) echo "::error::unknown publish-to: $TARGET"; exit 1 ;; esac
-          # One asset per file: the artefact, its .asc and its .sigstore.json. Maven layout files
-          # keep their own names, which start with artifactId-version, so they cannot collide inside
-          # one release. Everything else (the SBOM, the reproducibility statement, KEYS.txt) gets a
-          # prefix by folder and goes in part 1 only.
+          mirror=${GITHUB_REPOSITORY#*/}
+          version=${SET#edl/}
+          # Maven Central's checksum files for every file, signatures included: the hex digest alone.
+          while IFS= read -r f; do
+            for a in md5 sha1 sha256 sha512; do "${a}sum" "$f" | cut -d' ' -f1 | tr -d '\n' > "$f.$a"; done
+          done < <(find dist -type f ! -name '*.md5' ! -name '*.sha1' ! -name '*.sha256' ! -name '*.sha512' | sort)
           # Parts: each line of release-parts.txt is "<n> <glob>", n from 2, the glob over the Maven
           # layout path (group/path/artifactId/version/file), and * also matches /. A file no line
-          # names is in part 1.
-          # A version directory (one groupId, artifactId and version) must sit whole in one part.
+          # names is in part 1. A version directory must sit whole in one part.
           rules=()
           if [ -f release-parts.txt ]; then
             while read -r n glob; do
@@ -972,59 +1020,80 @@ jobs:
             done
             echo 1
           }
-          mkdir -p assets
+          # Served paths: Maven layout files under /maven2/; everything else (the SBOMs, VEX,
+          # attestations, KEYS.txt, the reproducibility statement) in the release's own folder,
+          # /releases/<mirror>/<version>/, named by its folder, in part 1 only.
           : > layout.tsv
           : > gav-parts.txt
           while IFS= read -r f; do
             rel=${f#dist/}
             case "$rel" in
-              sbom/*|vex/*|attestations/*) name="${rel%%/*}-$(basename "$rel")"; p=1 ;;
-              */*/*/*) name=$(basename "$rel"); p=$(part_of "$rel"); printf '%s %s\n' "$(dirname "$rel")" "$p" >> gav-parts.txt ;;
-              *) name="$rel"; p=1 ;;
+              sbom/*|vex/*|attestations/*) served="/releases/$mirror/$version/${rel//\//-}"; p=1 ;;
+              */*/*/*) served="/maven2/$rel"; p=$(part_of "$rel"); printf '%s %s\n' "$(dirname "$rel")" "$p" >> gav-parts.txt ;;
+              *) served="/releases/$mirror/$version/${rel//\//-}"; p=1 ;;
             esac
-            [ "$p" = "$PART" ] || continue
-            [ ! -e "assets/$name" ] || { echo "::error::two files map to the asset name $name"; exit 1; }
-            cp "$f" "assets/$name"
-            printf '%s\t%s\n' "$rel" "$name" >> layout.tsv
+            if [ "$p" = "$PART" ]; then printf '%s\t%s\n' "$served" "$f" >> layout.tsv; fi
           done < <(find dist -type f | sort)
           split=$(sort -u gav-parts.txt | awk '{ n[$1]++ } END { for (d in n) if (n[d] > 1) print d }')
           [ -z "$split" ] || { echo "::error::release-parts.txt splits a version directory across parts: $split"; exit 1; }
           [ -s layout.tsv ] || { echo "::error::part $PART holds no file, check release-parts.txt"; exit 1; }
-          [ "$(wc -l < layout.tsv)" -le 1000 ] || {
-            echo "::error::more than 1000 assets in this release. Split the project with release-parts.txt and part tags edl/<version>/part-<n>"; exit 1; }
-          # Immutable releases are on for the organisation. Assets are added to a draft, and the
-          # release is published once, which locks the assets and the tag.
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --prerelease \
-            --title "$GITHUB_REF_NAME" \
-            --notes "Built from source with the patch series on this branch. Signed with DEVELOPMENT keys, listed in KEYS.txt. Not for production. Served by ${REPOSITORY}."
-          (cd assets && find . -type f -print0 | xargs -0 gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY")
-          gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false
+          [ "$(wc -l < layout.tsv)" -le 5000 ] || {
+            echo "::error::more than 5000 files in this part. Split the project with release-parts.txt and part tags edl/<version>/part-<n>"; exit 1; }
+
+          if [ "$TARGET" = repository ]; then
+            while IFS=$'\t' read -r served f; do
+              jq -cn --arg path "$served" --argjson size "$(stat -c %s "$f")" '{path: $path, size: $size}'
+            done < layout.tsv | jq -s --arg repo "$GITHUB_REPOSITORY" --arg tag "$GITHUB_REF_NAME" '{repository: $repo, tag: $tag, files: .}' > manifest.json
+            # GitHub's OIDC token lives minutes: a new one for each call, masked, never printed.
+            fresh_token() {
+              OIDC=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+                "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$REPOSITORY" | jq -r .value)
+              echo "::add-mask::$OIDC"
+            }
+            fresh_token
+            code=$(curl -sS -o publish.json -w '%{http_code}' -X POST -H "Authorization: Bearer $OIDC" \
+              -H "Content-Type: application/json" --data @manifest.json "$REPOSITORY/api/v1/publish") || code=000
+            { echo "### Publish: HTTP $code"; echo '```'; cat publish.json; echo; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            if [ "$code" = 409 ] && jq -e --arg r "$GITHUB_REPOSITORY" --arg t "$GITHUB_REF_NAME" \
+              '.reasons == ["exists"] and .holder.repository == $r and .holder.tag == $t and .holder.complete == 1 and .holder.state != "refused"' \
+              publish.json > /dev/null 2>&1; then
+              # An earlier run of this tag completed the upload: only the GitHub release is left.
+              echo "The repository already holds this release." >> "$GITHUB_STEP_SUMMARY"
+            else
+              [ "$code" = 200 ] || { echo "::error::the repository refused the upload, see the job summary"; exit 1; }
+              upload_id=$(jq -r .upload_id publish.json)
+              mapfile -t paths < <(cut -f1 layout.tsv)
+              for ((i = 0; i < ${#paths[@]}; i += 100)); do
+                fresh_token
+                jq -n --arg u "$upload_id" '{upload_id: $u, paths: $ARGS.positional}' --args "${paths[@]:i:100}" > ask.json
+                curl -fsS -X POST -H "Authorization: Bearer $OIDC" -H "Content-Type: application/json" \
+                  --data @ask.json "$REPOSITORY/api/v1/upload-links" > links.json
+                [ "$(jq '.not_allowed | length' links.json)" = 0 ] || {
+                  echo "::error::the repository allows none of: $(jq -c .not_allowed links.json)"; exit 1; }
+                # A link is a credential for one file for 15 minutes: never printed.
+                while IFS=$'\t' read -r served url; do
+                  f=$(awk -F'\t' -v p="$served" '$1 == p { print $2; exit }' layout.tsv)
+                  curl -fsS --retry 3 --upload-file "$f" -o /dev/null "$url"
+                done < <(jq -r '.links[] | [.path, .url] | @tsv' links.json)
+              done
+              rm -f links.json ask.json
+              fresh_token
+              code=$(curl -sS -o complete.json -w '%{http_code}' -X POST -H "Authorization: Bearer $OIDC" \
+                -H "Content-Type: application/json" --data "$(jq -cn --arg u "$upload_id" '{upload_id: $u}')" \
+                "$REPOSITORY/api/v1/upload-complete") || code=000
+              { echo "### Upload complete: HTTP $code"; echo '```'; cat complete.json; echo; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+              [ "$code" = 200 ] || { echo "::error::the repository did not complete the upload, see the job summary"; exit 1; }
+            fi
+          fi
+
+          # The GitHub release of the tag, made once, with no file: GitHub's own source download of
+          # the tag is its content (owner decision 130). Immutable releases are on for the
+          # organisation, so publishing it locks it.
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "The GitHub release exists already." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --prerelease --title "$GITHUB_REF_NAME" \
+            --notes "Built from source with the patch series on this branch. Signed with DEVELOPMENT keys. Not for production. The built files are served by ${REPOSITORY}, with a token."
           gh api "repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME" > release.json
           [ "$(jq -r .immutable release.json)" = "true" ] || { echo "::error::the release is not immutable, turn on immutable releases for the organisation"; exit 1; }
-          [ "$TARGET" = repository ] || exit 0
-          # The publish manifest: every Maven layout file of this release with its asset id and
-          # four checksums. Signatures (.asc, .sigstore.json) are files of their own. Checksum
-          # files are not: the repository answers .sha256, .sha512, .sha1 and .md5 from these.
-          : > files.jsonl
-          while IFS=$'\t' read -r rel name; do
-            case "$rel" in */*/*/*) ;; *) continue ;; esac
-            case "$rel" in sbom/*|vex/*|attestations/*) continue ;; esac
-            id=$(jq -r --arg n "$name" '.assets[] | select(.name == $n) | .id' release.json)
-            [ -n "$id" ] || { echo "::error::asset $name is missing from the release"; exit 1; }
-            jq -cn --arg path "/maven2/$rel" --arg name "$name" --argjson id "$id" \
-              --argjson size "$(stat -c %s "assets/$name")" \
-              --arg sha256 "$(sha256sum "assets/$name" | cut -d' ' -f1)" \
-              --arg sha512 "$(sha512sum "assets/$name" | cut -d' ' -f1)" \
-              --arg sha1 "$(sha1sum "assets/$name" | cut -d' ' -f1)" \
-              --arg md5 "$(md5sum "assets/$name" | cut -d' ' -f1)" \
-              '{path: $path, asset_name: $name, asset_id: $id, size: $size, sha256: $sha256, sha512: $sha512, sha1: $sha1, md5: $md5}' >> files.jsonl
-          done < layout.tsv
-          jq -n --arg repo "$GITHUB_REPOSITORY" --arg tag "$GITHUB_REF_NAME" --argjson id "$(jq .id release.json)" \
-            --slurpfile files files.jsonl '{repository: $repo, tag: $tag, release_id: $id, files: $files}' > manifest.json
-          token=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$REPOSITORY" | jq -r .value)
-          echo "::add-mask::$token"
-          code=$(curl -sS -o publish.json -w '%{http_code}' -X POST -H "Authorization: Bearer $token" \
-            -H "Content-Type: application/json" --data @manifest.json "$REPOSITORY/api/v1/publish")
-          { echo "### Publish: HTTP $code"; echo '```'; cat publish.json; echo; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          [ "$code" = 200 ] || { echo "::error::the repository refused the upload, see the job summary"; exit 1; }
