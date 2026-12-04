@@ -305,19 +305,21 @@ jobs:
           TAG: ${{ steps.spec.outputs.tag }}
         run: |
           set -euo pipefail
-          git worktree add --detach src "refs/tags/${TAG}"
+          # Not `src`: the release branch holds upstream's own tree, and most projects have a src/
+          # folder (the first semver4j run stopped on "'src' already exists").
+          git worktree add --detach edl-src "refs/tags/${TAG}"
           # Vendored sources (git submodules, for example lz4 in lz4-java) come from our own mirror of
           # each, never from upstream at build time. The mirror must exist (mirror-create.sh --plain).
-          if [ -f src/.gitmodules ]; then
+          if [ -f edl-src/.gitmodules ]; then
             while read -r key url; do
               name=$(basename "${url%.git}" | tr '[:upper:]' '[:lower:]')
-              git -C src config "${key%.url}.url" "https://github.com/${GITHUB_REPOSITORY_OWNER}/${name}.git"
-            done < <(git -C src config -f .gitmodules --get-regexp '^submodule\..*\.url$')
-            git -C src submodule update --init --recursive --depth 1   # UNVERIFIED: the pinned commit must be reachable from a mirrored ref
+              git -C edl-src config "${key%.url}.url" "https://github.com/${GITHUB_REPOSITORY_OWNER}/${name}.git"
+            done < <(git -C edl-src config -f .gitmodules --get-regexp '^submodule\..*\.url$')
+            git -C edl-src submodule update --init --recursive --depth 1   # UNVERIFIED: the pinned commit must be reachable from a mirrored ref
           fi
           if [ -f patches/series ]; then
             grep -Ev '^[[:space:]]*(#|$)' patches/series | while read -r p; do
-              git -C src apply --verbose "../patches/$p"
+              git -C edl-src apply --verbose "../patches/$p"
             done
           fi
       - name: A download token for the organisation's artefact repository
@@ -404,7 +406,7 @@ jobs:
         env:
           VERSION: ${{ steps.spec.outputs.version }}
         run: |
-          mvn -B -ntp -f src/pom.xml -Dmaven.repo.local="$RUNNER_TEMP/m2" \
+          mvn -B -ntp -f edl-src/pom.xml -Dmaven.repo.local="$RUNNER_TEMP/m2" \
             "${VERSIONS_MAVEN}:set" -DnewVersion="$VERSION" -DgenerateBackupPoms=false -DprocessAllModules=true
       - name: Every dependency and plugin is signed by our key, or is a listed exception
         env:
@@ -413,7 +415,7 @@ jobs:
           set -euo pipefail
           [ -n "$FPR" ] || { echo "::error::organisation variable EDL_SIGNING_FINGERPRINT is not set"; exit 1; }
           { [ -f seed-keys-map.list ] && grep -Ev '^[[:space:]]*(#|$)' seed-keys-map.list || true; echo "* = 0x$FPR"; } > "$RUNNER_TEMP/keys-map.list"
-          if ! (cd src && mvn -B -ntp -Dmaven.repo.local="$RUNNER_TEMP/m2" "${PGPVERIFY_MAVEN}:check" \
+          if ! (cd edl-src && mvn -B -ntp -Dmaven.repo.local="$RUNNER_TEMP/m2" "${PGPVERIFY_MAVEN}:check" \
                 -Dpgpverify.keysMapLocation="$RUNNER_TEMP/keys-map.list" -Dpgpverify.verifyPluginDependencies=true \
                 -Dpgpverify.verifyAtypical=true) \
                 > "$RUNNER_TEMP/pgpverify.log" 2>&1; then
@@ -443,9 +445,9 @@ jobs:
           # override no file matched Maven Central, without it all four did, 2026-11-30). A value
           # set only in a parent POM is not seen by this check.
           ts=""
-          grep -q '<project.build.outputTimestamp>' src/pom.xml || ts="-Dproject.build.outputTimestamp=$TS"
-          (cd src && mvn -B -ntp -Dmaven.repo.local="$RUNNER_TEMP/m2" "${ENFORCER_MAVEN}:enforce" -Denforcer.rules=banDynamicVersions)
-          (cd src && bash -c "${command} -Dmaven.repo.local=$RUNNER_TEMP/m2 $ts") 2>&1 | tee "$RUNNER_TEMP/build.log"
+          grep -q '<project.build.outputTimestamp>' edl-src/pom.xml || ts="-Dproject.build.outputTimestamp=$TS"
+          (cd edl-src && mvn -B -ntp -Dmaven.repo.local="$RUNNER_TEMP/m2" "${ENFORCER_MAVEN}:enforce" -Denforcer.rules=banDynamicVersions)
+          (cd edl-src && bash -c "${command} -Dmaven.repo.local=$RUNNER_TEMP/m2 $ts") 2>&1 | tee "$RUNNER_TEMP/build.log"
           # A plugin without a version in the POM is resolved to whatever is newest: a floating version.
           if grep -E "'build\.plugins\.plugin\.version' for .* is missing" "$RUNNER_TEMP/build.log"; then
             echo "::error::a plugin has no exact version. Pin it with a patch (Reason: build)."
@@ -460,7 +462,7 @@ jobs:
           # takes the same file through failsafe.excludesFile).
           skip=()
           [ -f tests-skip.txt ] && skip=("-Dsurefire.excludesFile=$PWD/tests-skip.txt" "-Dfailsafe.excludesFile=$PWD/tests-skip.txt")
-          (cd src && mvn -B -ntp -fae -Dmaven.repo.local="$RUNNER_TEMP/m2" -Dgpg.skip "${skip[@]}" verify)
+          (cd edl-src && mvn -B -ntp -fae -Dmaven.repo.local="$RUNNER_TEMP/m2" -Dgpg.skip "${skip[@]}" verify)
       - name: Collect the outputs
         env:
           VERSION: ${{ steps.spec.outputs.version }}
@@ -479,10 +481,10 @@ jobs:
         if: matrix.copy == 'a'
         run: |
           set -euo pipefail
-          (cd src && mvn -B -ntp -Dmaven.repo.local="$RUNNER_TEMP/m2" "${CYCLONEDX_MAVEN}:makeAggregateBom" \
+          (cd edl-src && mvn -B -ntp -Dmaven.repo.local="$RUNNER_TEMP/m2" "${CYCLONEDX_MAVEN}:makeAggregateBom" \
             -DoutputFormat=json -DoutputName=bom.cdx -DschemaVersion=1.6)
           mkdir -p out/sbom
-          python3 - src/target/bom.cdx.json out/sbom/bom.cdx.json <<'PY'
+          python3 - edl-src/target/bom.cdx.json out/sbom/bom.cdx.json <<'PY'
           import json, os, re, sys
           bom = json.load(open(sys.argv[1]))
           patches = []
