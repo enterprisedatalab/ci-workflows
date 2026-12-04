@@ -68,15 +68,20 @@ by the commit SHA of this repository.
    an asset (decision B18, owner decision 104): the job computes SHA-256, SHA-512, SHA-1 and MD5
    of every file and sends them at publish, and the repository answers `.sha256`, `.sha512`,
    `.sha1` and `.md5` from D1 (Maven Resolver asks for `.sha1` and `.md5` by default).
-   Then it publishes: a draft GitHub release, one asset per file, then the release is published,
-   which locks it (immutable releases are on for the organisation, and the job refuses a mutable
-   one). Last it posts a manifest of every Maven layout file (path, asset id, size, SHA-256,
-   SHA-512, SHA-1, MD5) to the organisation's artefact repository,
-   `https://maven.enterprisedatalabs.org/api/v1/publish`, with the job's GitHub OIDC token. The
-   repository checks the token's workflow, GitHub's own SHA-256 digest of every asset, and the
-   file set, stages the version, and serves it only after its verifier has checked every
-   signature and the owner has promoted it. `publish-to: github-release` stops after the release,
-   for a test before the repository exists.
+   Then it makes the four checksum files (`.md5`, `.sha1`, `.sha256`, `.sha512`) of every file,
+   signatures included, and publishes to the organisation's artefact repository at
+   `https://maven.enterprisedatalabs.org`, which keeps every released file in a private store under
+   its real path: the list of paths and sizes to `/api/v1/publish` with the job's GitHub OIDC
+   token; one-off upload links into the staging store (`/api/v1/upload-links`, at most 100 a call,
+   15 minutes each); a PUT of each file; then `/api/v1/upload-complete`, which starts the
+   repository's verifier. Maven layout files go under `/maven2/`; the SBOMs, VEX, attestations,
+   `KEYS.txt` and the reproducibility statement into the release's own folder,
+   `/releases/<mirror>/<version>/`. The job never holds a storage key and never prints a link. The
+   verifier checks every checksum file and signature; the owner then promotes the release into the
+   served store. A rerun of the tag replaces its own unfinished upload; once complete, the version is
+   taken. Last, the GitHub release of the tag, with no file: GitHub's own source download is its
+   content (immutable releases are on for the organisation, and the job refuses a mutable one).
+   `publish-to: github-release` makes the GitHub release only, for a test without the repository.
 
 Check a file: `gpg --verify F.asc F`, `cosign verify-blob --key cosign.pub --bundle F.sigstore.json F`
 (cosign 3.1.5, flags from its help), and `gh attestation verify F --owner Enterprisedatalab`. Once
@@ -84,15 +89,17 @@ the first proof shows the signer identity GitHub writes, pin it with
 `--signer-repo Enterprisedatalab/ci-workflows` (decision D22, owner decision 109).
 
 ## Large projects: part tags (decision B18, owner decision 104)
-A GitHub release holds at most 1,000 assets. With an artefact, its `.asc` and its
-`.sigstore.json` per file, that is about 330 files, enough for nearly every project. A larger one
-(netty, lucene, jetty) is split. Its release branch carries `release-parts.txt`, one line per
+
+To point a mirror at the dev repository on `enterprisedatalabs.dev`, set its repository variable
+`EDL_REPOSITORY` to `dev`.
+One publish takes at most 5,000 files (an artefact, its `.asc`, its `.sigstore.json` and the four
+checksum files of each count), enough for nearly every project. A larger one (netty, lucene, jetty) is split. Its release branch carries `release-parts.txt`, one line per
 rule, `<n> <glob>`, n from 2, the glob matched against the Maven layout path
 (`group/path/artifactId/version/file`, a `*` also matches `/`). A file no rule names is in part 1.
 Every version directory (one groupId, artifactId and version) sits whole in one part, or the
 release fails. The owner tags `edl/<version>` (part 1, with the SBOMs, VEX, attestations,
 `KEYS.txt` and the reproducibility statement) and `edl/<version>/part-<n>` for each further part,
-all at the same commit. Each tag runs the whole workflow and publishes its own release. The
+all at the same commit. Each tag runs the whole workflow and publishes its own part. The
 release job checks that the tag's version equals `edlVersion` in `.buildspec` and that a part tag
 sits on the commit of `edl/<version>`. The repository maps the parts to one release set (the
 publish route records the tag without `/part-<n>`). The tag ruleset `refs/tags/edl/**` covers part
@@ -100,6 +107,12 @@ tags, and `mirror-create.sh` adds the `edl/*/part-*` deployment policy to the `r
 environment.
 
 ## Maven Central and the Gradle Plugin Portal (decision B15, owner decision 101)
+Every download from the artefact repository needs a token. The build job trades its GitHub OIDC
+token for a read only download token (`/api/v1/token`, 2 hours by default, up to 6 by the input
+`download-token-hours`), masked and kept only in
+the job's environment as `EDL_DOWNLOAD_TOKEN`: Maven reads it in `settings.xml` as
+`${env.EDL_DOWNLOAD_TOKEN}`, Gradle in the init script, both sending it with the first request.
+That is why the build job has `id-token: write`.
 Every build resolves from our three areas first: `maven.yml` writes a `settings.xml` with
 `/maven2/`, `/google/maven2/` and `/unbuilt/maven2/` for libraries and plugins, and `gradle.yml`
 writes an init script that adds them to the settings plugin repositories, the settings
