@@ -309,19 +309,21 @@ jobs:
           TAG: ${{ steps.spec.outputs.tag }}
         run: |
           set -euo pipefail
-          git worktree add --detach src "refs/tags/${TAG}"
+          # Not `src`: the release branch holds upstream's own tree, and most projects have a src/
+          # folder (the first semver4j run stopped on "'src' already exists").
+          git worktree add --detach edl-src "refs/tags/${TAG}"
           # Vendored sources (git submodules, for example lz4 in lz4-java) come from our own mirror of
           # each, never from upstream at build time. The mirror must exist (mirror-create.sh --plain).
-          if [ -f src/.gitmodules ]; then
+          if [ -f edl-src/.gitmodules ]; then
             while read -r key url; do
               name=$(basename "${url%.git}" | tr '[:upper:]' '[:lower:]')
-              git -C src config "${key%.url}.url" "https://github.com/${GITHUB_REPOSITORY_OWNER}/${name}.git"
-            done < <(git -C src config -f .gitmodules --get-regexp '^submodule\..*\.url$')
-            git -C src submodule update --init --recursive --depth 1   # UNVERIFIED: the pinned commit must be reachable from a mirrored ref
+              git -C edl-src config "${key%.url}.url" "https://github.com/${GITHUB_REPOSITORY_OWNER}/${name}.git"
+            done < <(git -C edl-src config -f .gitmodules --get-regexp '^submodule\..*\.url$')
+            git -C edl-src submodule update --init --recursive --depth 1   # UNVERIFIED: the pinned commit must be reachable from a mirrored ref
           fi
           if [ -f patches/series ]; then
             grep -Ev '^[[:space:]]*(#|$)' patches/series | while read -r p; do
-              git -C src apply --verbose "../patches/$p"
+              git -C edl-src apply --verbose "../patches/$p"
             done
           fi
       - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
@@ -432,17 +434,17 @@ jobs:
           . ./.buildspec
           # Only our signed dependencies (decision C6): Gradle's own dependency verification, strict,
           # with only our key trusted besides the listed exceptions (gradle docs, UNVERIFIED by a run).
-          [ -f src/gradle/verification-metadata.xml ] || {
+          [ -f edl-src/gradle/verification-metadata.xml ] || {
             echo "::error::no gradle/verification-metadata.xml. Add it with a patch (Reason: build)."
             exit 1
           }
           allowed=$(printf '%s\n' "$FPR"; grep -Eo '0x[0-9A-Fa-f]{40}' seed-keys-map.list 2>/dev/null | cut -c3- || true)
           while read -r k; do
             grep -qix "$k" <<<"$allowed" || { echo "::error::trusted key $k is neither ours nor a listed exception"; exit 1; }
-          done < <(grep -Eo 'trusted-key id="[0-9A-Fa-f]+"' src/gradle/verification-metadata.xml | grep -Eo '[0-9A-Fa-f]{16,}')
+          done < <(grep -Eo 'trusted-key id="[0-9A-Fa-f]+"' edl-src/gradle/verification-metadata.xml | grep -Eo '[0-9A-Fa-f]{16,}')
           # Gradle also accepts a component with only a checksum and no signature. Such a component
           # must be a listed exception (group:name:version in seed-keys-map.list), else the build stops.
-          python3 - src/gradle/verification-metadata.xml seed-keys-map.list <<'PY'
+          python3 - edl-src/gradle/verification-metadata.xml seed-keys-map.list <<'PY'
           import re, sys, xml.etree.ElementTree as ET
           ns = {"v": "https://schema.gradle.org/dependency-verification"}
           root = ET.parse(sys.argv[1]).getroot()
@@ -460,7 +462,7 @@ jobs:
               sys.exit("checksum only components that are not listed exceptions: " + ", ".join(bad))
           PY
           # The Gradle distribution is pinned by checksum, or the build stops.
-          grep -q '^distributionSha256Sum=' src/gradle/wrapper/gradle-wrapper.properties || {
+          grep -q '^distributionSha256Sum=' edl-src/gradle/wrapper/gradle-wrapper.properties || {
             echo "::error::gradle-wrapper.properties has no distributionSha256Sum. Add it with a patch (Reason: build)."
             exit 1
           }
@@ -470,7 +472,7 @@ jobs:
           # A build that asks for another JDK fails by name: list that JDK in the buildspec's
           # toolchainJdkUrls and toolchainJdkSha256s.
           export JDK_CI="$JAVA_HOME"
-          (cd src && bash -c "${command} --dependency-verification=strict --init-script $RUNNER_TEMP/gradle-init/edl.gradle -Pversion=$VERSION -Dmaven.repo.local=$RUNNER_TEMP/m2 $EDL_GRADLE_ARGS")
+          (cd edl-src && bash -c "${command} --dependency-verification=strict --init-script $RUNNER_TEMP/gradle-init/edl.gradle -Pversion=$VERSION -Dmaven.repo.local=$RUNNER_TEMP/m2 $EDL_GRADLE_ARGS")
       - name: The full upstream test suite (owner decision 38)
         if: matrix.copy == 'a'
         run: |
@@ -489,7 +491,7 @@ jobs:
             echo '} } }'
           } > "$RUNNER_TEMP/gradle-init/skip.gradle"
           # shellcheck disable=SC2086 # EDL_GRADLE_ARGS is a list of words, none with a space
-          (cd src && ./gradlew --no-daemon --continue --init-script "$RUNNER_TEMP/gradle-init/edl.gradle" \
+          (cd edl-src && ./gradlew --no-daemon --continue --init-script "$RUNNER_TEMP/gradle-init/edl.gradle" \
             --init-script "$RUNNER_TEMP/gradle-init/skip.gradle" $EDL_GRADLE_ARGS check)
       - name: Collect the outputs
         env:
@@ -510,10 +512,10 @@ jobs:
         run: |
           set -euo pipefail
           # shellcheck disable=SC2086 # EDL_GRADLE_ARGS is a list of words, none with a space
-          (cd src && ./gradlew --no-daemon --init-script "$RUNNER_TEMP/gradle-init/edl.gradle" $EDL_GRADLE_ARGS cyclonedxBom)
-          cp "$(find src/build/reports -name 'bom.json' | head -1)" src/target-bom.cdx.json   # UNVERIFIED output path
+          (cd edl-src && ./gradlew --no-daemon --init-script "$RUNNER_TEMP/gradle-init/edl.gradle" $EDL_GRADLE_ARGS cyclonedxBom)
+          cp "$(find edl-src/build/reports -name 'bom.json' | head -1)" edl-src/target-bom.cdx.json   # UNVERIFIED output path
           mkdir -p out/sbom
-          python3 - src/target-bom.cdx.json out/sbom/bom.cdx.json <<'PY'
+          python3 - edl-src/target-bom.cdx.json out/sbom/bom.cdx.json <<'PY'
           import json, os, re, sys
           bom = json.load(open(sys.argv[1]))
           patches = []
@@ -573,7 +575,7 @@ jobs:
           # The exception record goes beside the SBOM and is covered by the build attestation.
           mkdir -p out/sbom/seeds
           cp seed-keys-map.list out/sbom/seeds/
-          cp src/gradle/verification-metadata.xml out/sbom/seeds/
+          cp edl-src/gradle/verification-metadata.xml out/sbom/seeds/
       - name: SPDX SBOM converted from the CycloneDX one (decision O11, owner decision 86)
         if: matrix.copy == 'a'
         # The CycloneDX SBOM stays the full record (patch pedigree, seeds). The SPDX 2.3 JSON is
