@@ -246,7 +246,7 @@ jobs:
               if (src == "") { print "::error::seed-keys-map.list line " NR " has no source comment above it: " $0; bad = 1 }
               else if (src == "bootstrap-once" && tool != "true") { print "::error::seed-keys-map.list line " NR " is bootstrap-once, allowed only on a build or check tool mirror: " $0; bad = 1 }
               else if ((src == "deferred-tool" || src == "test-only") && $0 !~ /^[[:space:]]*[A-Za-z0-9._-]+:[A-Za-z0-9._-]+:[A-Za-z0-9._+-]+[[:space:]]*=[[:space:]]*0x[0-9A-Fa-f]+[[:space:]]*$/) {
-                print "::error::seed-keys-map.list line " NR " is " src ": it needs exact coordinates and upstream's key, groupId:artifactId:version = 0x<fingerprint>: " $0; bad = 1 }
+                print "::error::seed-keys-map.list line " NR " is " src ": it needs exact coordinates and the upstream key, groupId:artifactId:version = 0x<fingerprint>: " $0; bad = 1 }
               src = ""
             }
             END { exit bad }' seed-keys-map.list
