@@ -230,7 +230,8 @@ jobs:
         #                                       coordinates only
         # The build job checks that a deferred-tool or test-only line is what it says. No Maven
         # Central binary is ever a seed: deferred-tool and test-only lines name upstream's own key,
-        # and nothing a released jar needs to compile or run may be one of them.
+        # or noSig for an old file upstream never signed (then its trusted checksum is its only
+        # pin), and nothing a released jar needs to compile or run may be one of them.
         run: |
           set -euo pipefail
           [ -f seed-keys-map.list ] || exit 0
@@ -245,8 +246,8 @@ jobs:
             {
               if (src == "") { print "::error::seed-keys-map.list line " NR " has no source comment above it: " $0; bad = 1 }
               else if (src == "bootstrap-once" && tool != "true") { print "::error::seed-keys-map.list line " NR " is bootstrap-once, allowed only on a build or check tool mirror: " $0; bad = 1 }
-              else if ((src == "deferred-tool" || src == "test-only") && $0 !~ /^[[:space:]]*[A-Za-z0-9._-]+:[A-Za-z0-9._-]+:[A-Za-z0-9._+-]+[[:space:]]*=[[:space:]]*0x[0-9A-Fa-f]+[[:space:]]*$/) {
-                print "::error::seed-keys-map.list line " NR " is " src ": it needs exact coordinates and the upstream key, groupId:artifactId:version = 0x<fingerprint>: " $0; bad = 1 }
+              else if ((src == "deferred-tool" || src == "test-only") && $0 !~ /^[[:space:]]*[A-Za-z0-9._-]+:[A-Za-z0-9._-]+:[A-Za-z0-9._+-]+[[:space:]]*=[[:space:]]*(0x[0-9A-Fa-f]+|noSig)[[:space:]]*$/) {
+                print "::error::seed-keys-map.list line " NR " is " src ": it needs exact coordinates and the upstream key or noSig, groupId:artifactId:version = 0x<fingerprint>: " $0; bad = 1 }
               src = ""
             }
             END { exit bad }' seed-keys-map.list
@@ -469,8 +470,11 @@ jobs:
             # built by us first, or be Google's build (source: google, Google's key or noSig,
             # UNVERIFIED which), a bootstrap-once copy on a tool's own mirror, or an unbuilt file
             # with its bug issue. Never a Maven Central binary (owner decision 40).
+            # Neither grep may end the step when it finds nothing: on a first run the build must go on.
             { echo '### Refused artefacts: build them first, or list them with their source'; echo '```';
-              grep -E '^[[:space:]]+[^ ]+:[^ ]+:[^ ]+ = 0x[0-9A-Fa-f]+' "$RUNNER_TEMP/pgpverify.log" | sed 's/^[[:space:]]*//' | sort -u;
+              grep -E '^[[:space:]]+[^ ]+:[^ ]+:[^ ]+ = 0x[0-9A-Fa-f]+' "$RUNNER_TEMP/pgpverify.log" | sed 's/^[[:space:]]*//' | sort -u || true;
+              echo '```'; echo '### Other signature errors (an unsigned file listed with a key needs noSig)'; echo '```';
+              grep -E '^\[ERROR\] (Unsigned|Invalid|Not allowed|No )' "$RUNNER_TEMP/pgpverify.log" | sort -u || true;
               echo '```'; } >> "$GITHUB_STEP_SUMMARY"
             echo "::error::dependencies not signed by our key and not listed as exceptions, see the job summary"
             # On the first run of a mirror the build goes on, so the checksum record holds every
